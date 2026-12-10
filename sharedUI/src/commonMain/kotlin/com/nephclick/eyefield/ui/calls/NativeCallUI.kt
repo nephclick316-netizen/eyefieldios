@@ -11,5 +11,10 @@ expect fun NativeCallUI(
     isVideoCall: Boolean,
     otherUserName: String = "User",
     otherUserAvatarUrl: String? = null,
+    initialSpeakerOn: Boolean = isVideoCall,
     onCallEnded: () -> Unit
 )
+
+/** System back button / gesture while a call is on screen (Android); no-op elsewhere. */
+@Composable
+expect fun CallBackHandler(enabled: Boolean, onBack: () -> Unit)

@@ -1,3 +1,4 @@
+import java.io.File
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -59,8 +60,8 @@ android {
         applicationId = "com.nephclick.eyefield"
         minSdk = libs.versions.android.minSdk.get().toInt()
         targetSdk = libs.versions.android.targetSdk.get().toInt()
-        versionCode = 30
-        versionName = "1.0.30"
+        versionCode = 53
+        versionName = "1.0.53"
     }
     packaging {
         resources {
@@ -80,7 +81,7 @@ android {
             )
             signingConfig = signingConfigs.getByName("release")
             ndk {
-                debugSymbolLevel = "FULL"
+                debugSymbolLevel = "SYMBOL_TABLE"
             }
         }
     }
@@ -93,12 +94,61 @@ android {
     }
 }
 
+tasks.matching { it.name == "extractReleaseNativeSymbolTables" }.configureEach {
+    val mergedLibsDir = layout.buildDirectory.dir("intermediates/merged_native_libs/release/mergeReleaseNativeLibs/out/lib")
+    val symbolOutDir = layout.buildDirectory.dir("intermediates/native_symbol_tables/release/extractReleaseNativeSymbolTables/out")
+    val localPropsFile = rootProject.file("local.properties")
+    val sdkDirFromProps = if (localPropsFile.exists()) {
+        localPropsFile.readLines()
+            .firstOrNull { it.trim().startsWith("sdk.dir=") }
+            ?.substringAfter("sdk.dir=")
+            ?.trim()
+    } else null
+    val sdkDirPath = sdkDirFromProps
+        ?: System.getenv("ANDROID_HOME")
+        ?: System.getenv("ANDROID_SDK_ROOT")
+        ?: ""
+    val ndkVersionStr = android.ndkVersion
+
+    doLast {
+        val inDir = mergedLibsDir.get().asFile
+        val outDir = symbolOutDir.get().asFile
+        val existingSyms = outDir.walkTopDown().filter { it.isFile && it.name.endsWith(".sym") }.toList()
+        if (existingSyms.isEmpty() && inDir.exists() && sdkDirPath.isNotBlank()) {
+            val prebuiltDir = File(sdkDirPath, "ndk/$ndkVersionStr/toolchains/llvm/prebuilt")
+            val objcopy = prebuiltDir.listFiles()
+                ?.map { File(it, "bin/llvm-objcopy") }
+                ?.firstOrNull { it.exists() }
+                ?: prebuiltDir.listFiles()
+                    ?.map { File(it, "bin/llvm-objcopy.exe") }
+                    ?.firstOrNull { it.exists() }
+
+            if (objcopy != null) {
+                inDir.listFiles()?.filter { it.isDirectory }?.forEach { abiDir ->
+                    val targetAbiDir = File(outDir, abiDir.name)
+                    targetAbiDir.mkdirs()
+                    abiDir.listFiles()?.filter { it.isFile && it.name.endsWith(".so") }?.forEach { soFile ->
+                        val symFile = File(targetAbiDir, "${soFile.name}.sym")
+                        val proc = ProcessBuilder(objcopy.absolutePath, "--only-keep-debug", soFile.absolutePath, symFile.absolutePath)
+                            .redirectErrorStream(true)
+                            .start()
+                        val exitCode = proc.waitFor()
+                        if (exitCode != 0 || !symFile.exists() || symFile.length() == 0L) {
+                            soFile.copyTo(symFile, overwrite = true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 tasks.register<Zip>("packageReleaseNativeDebugSymbols") {
-    dependsOn("mergeReleaseNativeLibs")
+    dependsOn("extractReleaseNativeSymbolTables")
     archiveFileName.set("native-debug-symbols.zip")
     destinationDirectory.set(file("${layout.buildDirectory.get()}/outputs/symbols"))
-    from("${layout.buildDirectory.get()}/intermediates/merged_native_libs/release/mergeReleaseNativeLibs/out/lib") {
-        include("**/*.so")
+    from("${layout.buildDirectory.get()}/intermediates/native_symbol_tables/release/extractReleaseNativeSymbolTables/out") {
+        include("**/*.sym", "**/*.so")
     }
 }
 

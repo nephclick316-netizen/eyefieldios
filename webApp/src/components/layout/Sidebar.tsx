@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import { NavLink, useLocation } from "react-router-dom";
 import { motion } from "framer-motion";
-import { MessageCircle, User, Phone, Briefcase, Smile, Settings, LogOut, Tag } from "lucide-react";
+import { User, Phone, Briefcase, Smile, Settings, LogOut, Tag } from "lucide-react";
 import { useLanguage } from "@/context/LanguageContext";
 import CascadeaLogo from "../CascadeaLogo";
 import CascadeaLogoOrange from "../CascadeaLogoOrange";
@@ -31,7 +31,6 @@ const Sidebar = () => {
     { path: "/", icon: CascadeaRunningIcon, label: t("nav.home") },
     { path: "/shop", icon: Tag, label: "Deals" },
     { path: "/echo", icon: Smile, label: t("nav.echo") },
-    { path: "/chat", icon: MessageCircle, label: t("nav.chat") },
     { path: "/calls", icon: Phone, label: "Calls" },
     { path: "/business", icon: Briefcase, label: "Business" },
     { path: "/contacts", icon: User, label: "Contacts" },

@@ -2,6 +2,7 @@ package com.nephclick.eyefield.ui.calls
 
 import android.Manifest
 import android.view.SurfaceView
+import android.view.TextureView
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -15,6 +16,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -55,6 +58,45 @@ import eyefield.sharedui.generated.resources.photo_camera
 import eyefield.sharedui.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
 
+private fun applyAndroidSpeakerphone(
+    context: android.content.Context,
+    engine: RtcEngine?,
+    enabled: Boolean
+) {
+    // 1. The phone system (Telecom) owns the route of registered calls: ask it first.
+    com.nephclick.eyefield.utils.CallIntentBridge.systemCallHooks?.onSpeakerChanged(enabled)
+    // 2. The call engine's own routing.
+    try {
+        engine?.setEnableSpeakerphone(enabled)
+    } catch (_: Throwable) {}
+    // 3. Check shortly after, and correct the route directly if neither took effect.
+    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+        ensureSpeakerRoute(context, enabled)
+    }, 600L)
+}
+
+private fun ensureSpeakerRoute(context: android.content.Context, enabled: Boolean) {
+    val am = context.getSystemService(android.content.Context.AUDIO_SERVICE) as? android.media.AudioManager ?: return
+    try {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            val current = am.communicationDevice?.type
+            val onSpeaker = current == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+            if (enabled && !onSpeaker) {
+                am.availableCommunicationDevices
+                    .firstOrNull { it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                    ?.let { am.setCommunicationDevice(it) }
+            } else if (!enabled && onSpeaker) {
+                am.clearCommunicationDevice()
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            if (am.isSpeakerphoneOn != enabled) am.isSpeakerphoneOn = enabled
+        }
+    } catch (t: Throwable) {
+        android.util.Log.w("AgoraCall", "Speaker route fallback failed: ${t.message}")
+    }
+}
+
 @Composable
 actual fun NativeCallUI(
     roomName: String,
@@ -64,15 +106,19 @@ actual fun NativeCallUI(
     isVideoCall: Boolean,
     otherUserName: String,
     otherUserAvatarUrl: String?,
+    initialSpeakerOn: Boolean,
     onCallEnded: () -> Unit
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
 
     var rtcEngine by remember { mutableStateOf<RtcEngine?>(null) }
+    // One self-view for the whole call. It is bound to the camera when the engine is created
+    // (before startPreview), so the user's own picture never depends on Compose recomposition timing.
+    val localVideoView = remember { TextureView(context) }
     var isMicMuted by remember { mutableStateOf(false) }
     var isCameraOff by remember { mutableStateOf(!isVideoCall) }
-    var isSpeakerOn by remember { mutableStateOf(isVideoCall) }
+    var isSpeakerOn by remember { mutableStateOf(initialSpeakerOn) }
     var isFrontCamera by remember { mutableStateOf(true) }
 
     var isConnected by remember { mutableStateOf(false) }
@@ -88,7 +134,8 @@ actual fun NativeCallUI(
     var localQuality by remember { mutableStateOf(0) }                 // Agora QUALITY_* (0 unknown, 1 best … 6 down)
     var remoteQuality by remember { mutableStateOf(0) }
     var isOnHoldForPhoneCall by remember { mutableStateOf(false) }    // a cellular call / other app took audio focus
-    var audioRoute by remember { mutableStateOf(if (isVideoCall) Constants.AUDIO_ROUTE_SPEAKERPHONE else Constants.AUDIO_ROUTE_EARPIECE) }
+    var audioRoute by remember { mutableStateOf(if (initialSpeakerOn) Constants.AUDIO_ROUTE_SPEAKERPHONE else Constants.AUDIO_ROUTE_EARPIECE) }
+    var lastSpeakerTapAt by remember { mutableStateOf(0L) }
     var remoteDropJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     val strCallDropped = stringResource(Res.string.call_dropped_lost)
 
@@ -99,6 +146,11 @@ actual fun NativeCallUI(
                 android.util.Log.d("AgoraCall", "onJoinChannelSuccess: channel=$channel, uid=$uid")
                 coroutineScope.launch {
                     isConnected = true
+                    // Apply speaker/earpiece routing AFTER Agora joins and enters MODE_IN_COMMUNICATION
+                    // so the very first video or voice call always has clear 2-way audio.
+                    rtcEngine?.muteLocalAudioStream(isMicMuted)
+                    rtcEngine?.muteAllRemoteAudioStreams(false)
+                    applyAndroidSpeakerphone(context, rtcEngine, isSpeakerOn)
                 }
             }
 
@@ -203,6 +255,7 @@ actual fun NativeCallUI(
         val cameraGranted = permissions[Manifest.permission.CAMERA] == true
 
         if (audioGranted && (!isVideoCall || cameraGranted)) {
+            com.nephclick.eyefield.utils.CallIntentBridge.systemCallHooks?.onCallMediaPermissionsGranted()
             try {
                 android.util.Log.d("AgoraCall", "Permissions granted. Initializing RtcEngine with appId=$appId, roomName=$roomName")
                 val config = RtcEngineConfig().apply {
@@ -211,29 +264,49 @@ actual fun NativeCallUI(
                     mEventHandler = rtcEventHandler
                 }
                 val engine = RtcEngine.create(config).apply {
-                    setAudioProfile(Constants.AUDIO_PROFILE_SPEECH_STANDARD, Constants.AUDIO_SCENARIO_DEFAULT)
                     setChannelProfile(Constants.CHANNEL_PROFILE_COMMUNICATION)
+                    setAudioProfile(Constants.AUDIO_PROFILE_SPEECH_STANDARD, Constants.AUDIO_SCENARIO_DEFAULT)
+                    // Always enable local & remote audio explicitly on BOTH voice AND video calls
+                    // with Opus FEC packet-loss protection so calls stay clear even on weak 3G/4G.
+                    enableAudio()
+                    enableLocalAudio(true)
+                    muteLocalAudioStream(false)
+                    muteAllRemoteAudioStreams(false)
+                    setDefaultAudioRoutetoSpeakerphone(isSpeakerOn)
+                    try {
+                        setParameters("{\"che.audio.fec\":true}")
+                        setParameters("{\"che.audio.dtx\":true}")
+                    } catch (_: Throwable) {}
+
                     if (isVideoCall) {
                         enableVideo()
-                        // Adaptive quality: 640x360@15fps baseline, Agora lowers resolution/fps on weak networks
+                        // Weak-network resilient video: lighter 480x360@15fps baseline + dual-stream +
+                        // automatic audio-only fallback when bandwidth drops, restoring video automatically.
                         setVideoEncoderConfiguration(
                             io.agora.rtc2.video.VideoEncoderConfiguration(
-                                io.agora.rtc2.video.VideoEncoderConfiguration.VD_640x360,
+                                io.agora.rtc2.video.VideoEncoderConfiguration.VD_480x360,
                                 io.agora.rtc2.video.VideoEncoderConfiguration.FRAME_RATE.FRAME_RATE_FPS_15,
                                 io.agora.rtc2.video.VideoEncoderConfiguration.STANDARD_BITRATE,
                                 io.agora.rtc2.video.VideoEncoderConfiguration.ORIENTATION_MODE.ORIENTATION_MODE_ADAPTIVE
                             ).apply {
-                                degradationPrefer = io.agora.rtc2.video.VideoEncoderConfiguration.DEGRADATION_PREFERENCE.MAINTAIN_BALANCED
+                                minBitrate = 120
+                                degradationPrefer = io.agora.rtc2.video.VideoEncoderConfiguration.DEGRADATION_PREFERENCE.MAINTAIN_FRAMERATE
+                            }
+                        )
+                        try {
+                            enableDualStreamMode(true)
+                            setRemoteSubscribeFallbackOption(Constants.STREAM_FALLBACK_OPTION_AUDIO_ONLY)
+                        } catch (_: Throwable) {}
+                        // Bind the self-view first, then start the camera preview, so the user sees
+                        // themselves immediately (before and after the other person joins).
+                        enableLocalVideo(true)
+                        setupLocalVideo(
+                            VideoCanvas(localVideoView, VideoCanvas.RENDER_MODE_HIDDEN, 0).apply {
+                                mirrorMode = Constants.VIDEO_MIRROR_MODE_AUTO
                             }
                         )
                         startPreview()
-                    } else {
-                        enableAudio()
                     }
-
-                    // Setup default audio routing (Signal protocol: voice = earpiece, video = speaker)
-                    setDefaultAudioRoutetoSpeakerphone(isVideoCall)
-                    setEnableSpeakerphone(isVideoCall)
 
                     val options = io.agora.rtc2.ChannelMediaOptions().apply {
                         channelProfile = Constants.CHANNEL_PROFILE_COMMUNICATION
@@ -297,9 +370,46 @@ actual fun NativeCallUI(
         rtcEngine = null
     }
 
-    BackHandler {
-        leaveChannel()
-        onCallEnded()
+    val isMinimized by CallOverlayManager.isMinimized.collectAsState()
+    val inPip by CallOverlayManager.isInPictureInPicture.collectAsState()
+    // Back keeps the call running in a small floating window (like WhatsApp/Signal) instead of
+    // hanging up. The call only ends with the red button, or when the other person hangs up.
+    BackHandler(enabled = !isMinimized) {
+        CallOverlayManager.minimize()
+    }
+
+    val callAudioManager = remember {
+        context.getSystemService(android.content.Context.AUDIO_SERVICE) as? android.media.AudioManager
+    }
+    var requestCallFocus by remember { mutableStateOf({}) }
+    fun resumeFromHold() {
+        isOnHoldForPhoneCall = false
+        requestCallFocus()
+        rtcEngine?.muteLocalAudioStream(isMicMuted)
+        rtcEngine?.muteAllRemoteAudioStreams(false)
+        applyAndroidSpeakerphone(context, rtcEngine, isSpeakerOn)
+    }
+    // The phone system put the call on hold (the user answered a regular call) / took it off hold
+    val systemHold by com.nephclick.eyefield.utils.CallIntentBridge.systemHold.collectAsState()
+    LaunchedEffect(systemHold) {
+        if (systemHold && !isOnHoldForPhoneCall) {
+            isOnHoldForPhoneCall = true
+            rtcEngine?.muteLocalAudioStream(true)
+            rtcEngine?.muteAllRemoteAudioStreams(true)
+        } else if (!systemHold && isOnHoldForPhoneCall) {
+            resumeFromHold()
+        }
+    }
+    // Focus doesn't always come back after a phone call ends; resume once the phone call is over.
+    LaunchedEffect(isOnHoldForPhoneCall) {
+        var idleChecks = 0
+        while (isOnHoldForPhoneCall) {
+            delay(1000)
+            val stillBusy = isPhoneCallActive(context, callAudioManager) ||
+                com.nephclick.eyefield.utils.CallIntentBridge.systemHold.value
+            idleChecks = if (stillBusy) 0 else idleChecks + 1
+            if (idleChecks >= 2) resumeFromHold()
+        }
     }
 
     val activity = context as? android.app.Activity
@@ -325,21 +435,24 @@ actual fun NativeCallUI(
             }
         }
 
-        // Audio focus: pauses music/videos for the call, and puts the call on hold when a
-        // cellular call (or another call app) takes the audio.
-        val audioManager = context.getSystemService(android.content.Context.AUDIO_SERVICE) as? android.media.AudioManager
+        // Audio focus: pauses music/videos for the call. EyeField's own system call (Telecom) and the
+        // call engine also take audio focus right as the call connects; treating that as "a phone
+        // call took over" used to mute both sides (no sound until the other person called back).
+        // So focus loss only puts the call on hold when a real phone call is actually active.
+        val audioManager = callAudioManager
         val focusListener = android.media.AudioManager.OnAudioFocusChangeListener { change ->
             when (change) {
                 android.media.AudioManager.AUDIOFOCUS_LOSS,
-                android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                    isOnHoldForPhoneCall = true
-                    rtcEngine?.muteLocalAudioStream(true)
-                    rtcEngine?.muteAllRemoteAudioStreams(true)
+                android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> coroutineScope.launch {
+                    delay(500)
+                    if (!isOnHoldForPhoneCall && isPhoneCallActive(context, audioManager)) {
+                        isOnHoldForPhoneCall = true
+                        rtcEngine?.muteLocalAudioStream(true)
+                        rtcEngine?.muteAllRemoteAudioStreams(true)
+                    }
                 }
-                android.media.AudioManager.AUDIOFOCUS_GAIN -> {
-                    isOnHoldForPhoneCall = false
-                    rtcEngine?.muteLocalAudioStream(isMicMuted)
-                    rtcEngine?.muteAllRemoteAudioStreams(false)
+                android.media.AudioManager.AUDIOFOCUS_GAIN -> coroutineScope.launch {
+                    if (isOnHoldForPhoneCall) resumeFromHold()
                 }
             }
         }
@@ -354,12 +467,15 @@ actual fun NativeCallUI(
                 .setOnAudioFocusChangeListener(focusListener)
                 .build()
         } else null
-        try {
-            if (focusRequest != null) audioManager?.requestAudioFocus(focusRequest)
-            else @Suppress("DEPRECATION") audioManager?.requestAudioFocus(
-                focusListener, android.media.AudioManager.STREAM_VOICE_CALL, android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
-            )
-        } catch (_: Throwable) {}
+        requestCallFocus = {
+            try {
+                if (focusRequest != null) audioManager?.requestAudioFocus(focusRequest)
+                else @Suppress("DEPRECATION") audioManager?.requestAudioFocus(
+                    focusListener, android.media.AudioManager.STREAM_VOICE_CALL, android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
+                )
+            } catch (_: Throwable) {}
+        }
+        requestCallFocus()
 
         onDispose {
             try {
@@ -389,11 +505,27 @@ actual fun NativeCallUI(
         }
     }
 
-    LaunchedEffect(audioRoute) { isSpeakerOn = audioRoute == Constants.AUDIO_ROUTE_SPEAKERPHONE }
+    // Reflect the real route (e.g. headset plugged in, Bluetooth connected), except right after the
+    // user tapped the speaker button while the system is still switching.
+    LaunchedEffect(audioRoute) {
+        if (getCurrentTimeMs() - lastSpeakerTapAt > 1500L) {
+            isSpeakerOn = audioRoute == Constants.AUDIO_ROUTE_SPEAKERPHONE
+        }
+    }
     val isBluetooth = audioRoute == Constants.AUDIO_ROUTE_BLUETOOTH_DEVICE_HFP || audioRoute == Constants.AUDIO_ROUTE_BLUETOOTH_DEVICE_A2DP
     val isHeadset = audioRoute == Constants.AUDIO_ROUTE_HEADSET || audioRoute == Constants.AUDIO_ROUTE_HEADSETNOMIC
-    // Poor = Agora quality 4 (poor) / 5 (bad) / 6 (down) on either side
+    // Poor = Agora quality 4 (poor) / 5 (bad) / 6 (down) on either side.
+    // Debounce 3s so momentary 1-second cellular jitter never spams the weak-connection banner.
     val worstQuality = maxOf(localQuality, remoteQuality)
+    var sustainedWeakNetwork by remember { mutableStateOf(false) }
+    LaunchedEffect(isConnected, worstQuality) {
+        if (isConnected && worstQuality >= 4) {
+            delay(3000)
+            sustainedWeakNetwork = true
+        } else {
+            sustainedWeakNetwork = false
+        }
+    }
     val strOnHold = stringResource(Res.string.call_on_hold_phone)
     val strReconnecting = stringResource(Res.string.call_reconnecting)
     val strRemoteDropped = stringResource(Res.string.call_remote_dropped, otherUserName)
@@ -403,7 +535,7 @@ actual fun NativeCallUI(
         isOnHoldForPhoneCall -> strOnHold
         isReconnecting -> strReconnecting
         isRemoteReconnecting -> strRemoteDropped
-        isConnected && worstQuality >= 4 -> if (localQuality >= remoteQuality) strWeakLocal else strWeakRemote
+        sustainedWeakNetwork -> if (localQuality >= remoteQuality) strWeakLocal else strWeakRemote
         else -> null
     }
 
@@ -431,6 +563,43 @@ actual fun NativeCallUI(
         }
     }
 
+    // In Android's picture-in-picture window there is no room (or touch) for the controls
+    LaunchedEffect(inPip) { if (inPip) showControls = false }
+
+    if (isMinimized && !inPip) {
+        val hangUp = {
+            leaveChannel()
+            onCallEnded()
+        }
+        val status = when {
+            isRemoteLeft -> stringResource(Res.string.call_ended_label)
+            !isConnected -> stringResource(Res.string.connecting_dots)
+            isOnHoldForPhoneCall -> strOnHold
+            isReconnecting -> strReconnecting
+            else -> formatDuration(callDuration)
+        }
+        if (isVideoCall) {
+            MiniVideoWindow(
+                rtcEngine = rtcEngine,
+                remoteUid = remoteUid?.takeIf { !isRemoteVideoMuted },
+                localVideoView = localVideoView.takeIf { !isCameraOff },
+                otherUserName = otherUserName,
+                statusText = status,
+                onExpand = { CallOverlayManager.expand() },
+                onHangUp = hangUp
+            )
+        } else {
+            MinimizedCallBar(
+                otherUserName = otherUserName,
+                statusText = status,
+                statusColor = if (isConnected) Color(0xFF4ADE80) else Color(0xFFFBBF24),
+                onExpand = { CallOverlayManager.expand() },
+                onHangUp = hangUp
+            )
+        }
+        return
+    }
+
     if (isVideoCall) {
         // ==========================================
         // PROFESSIONAL VIDEO CALL UI
@@ -448,16 +617,23 @@ actual fun NativeCallUI(
         ) {
             // Full Screen Remote Video Canvas
             if (remoteUid != null && !isRemoteVideoMuted) {
-                AndroidView(
-                    factory = { ctx ->
-                        SurfaceView(ctx).apply {
+                key(rtcEngine, remoteUid) {
+                    AndroidView(
+                        factory = { ctx ->
+                            SurfaceView(ctx).apply {
+                                rtcEngine?.setupRemoteVideo(
+                                    VideoCanvas(this, VideoCanvas.RENDER_MODE_HIDDEN, remoteUid!!)
+                                )
+                            }
+                        },
+                        update = { view ->
                             rtcEngine?.setupRemoteVideo(
-                                VideoCanvas(this, VideoCanvas.RENDER_MODE_HIDDEN, remoteUid!!)
+                                VideoCanvas(view, VideoCanvas.RENDER_MODE_HIDDEN, remoteUid!!)
                             )
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize()
-                )
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             } else {
                 // Remote video placeholder
                 Box(
@@ -509,13 +685,13 @@ actual fun NativeCallUI(
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
                             text = if (isRemoteLeft) {
-                                "Call Ended"
+                                stringResource(Res.string.call_ended_label)
                             } else if (isRemoteVideoMuted) {
-                                "Camera turned off"
+                                stringResource(Res.string.call_camera_turned_off)
                             } else if (!isConnected) {
-                                "Connecting video..."
+                                stringResource(Res.string.call_connecting_video)
                             } else {
-                                "Waiting for video feed..."
+                                stringResource(Res.string.call_waiting_video)
                             },
                             color = Color.White.copy(alpha = 0.7f),
                             fontSize = 15.sp
@@ -536,13 +712,17 @@ actual fun NativeCallUI(
                         .background(Color.Black)
                 ) {
                     AndroidView(
-                        factory = { ctx ->
-                            SurfaceView(ctx).apply {
-                                setZOrderMediaOverlay(true)
-                                rtcEngine?.setupLocalVideo(
-                                    VideoCanvas(this, VideoCanvas.RENDER_MODE_HIDDEN, 0)
-                                )
-                            }
+                        factory = {
+                            // Re-use the view the engine is already rendering into; detach it from any
+                            // previous container (e.g. after the camera was turned off and on again).
+                            (localVideoView.parent as? android.view.ViewGroup)?.removeView(localVideoView)
+                            // Re-bind after the view was moved (minimized window / picture-in-picture)
+                            rtcEngine?.setupLocalVideo(
+                                VideoCanvas(localVideoView, VideoCanvas.RENDER_MODE_HIDDEN, 0).apply {
+                                    mirrorMode = Constants.VIDEO_MIRROR_MODE_AUTO
+                                }
+                            )
+                            localVideoView
                         },
                         modifier = Modifier.fillMaxSize()
                     )
@@ -566,7 +746,7 @@ actual fun NativeCallUI(
                             colorFilter = ColorFilter.tint(Color.White.copy(alpha = 0.5f))
                         )
                         Spacer(modifier = Modifier.height(4.dp))
-                        Text("Cam Off", color = Color.White.copy(alpha = 0.6f), fontSize = 11.sp)
+                        Text(stringResource(Res.string.call_cam_off_short), color = Color.White.copy(alpha = 0.6f), fontSize = 11.sp)
                     }
                 }
             }
@@ -603,7 +783,7 @@ actual fun NativeCallUI(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "•  ${if (isConnected) formatDuration(callDuration) else "Connecting"}",
+                                text = "•  ${if (isConnected) formatDuration(callDuration) else stringResource(Res.string.connecting_dots)}",
                                 color = if (isConnected) Color(0xFF4ADE80) else Color(0xFFFBBF24),
                                 fontSize = 13.sp
                             )
@@ -691,6 +871,7 @@ actual fun NativeCallUI(
                                 isCameraOff = !isCameraOff
                                 rtcEngine?.muteLocalVideoStream(isCameraOff)
                                 rtcEngine?.enableLocalVideo(!isCameraOff)
+                                if (!isCameraOff) rtcEngine?.startPreview()
                             },
                             modifier = Modifier
                                 .size(48.dp)
@@ -727,8 +908,11 @@ actual fun NativeCallUI(
                         // Toggle Speaker
                         IconButton(
                             onClick = {
-                                isSpeakerOn = !isSpeakerOn
-                                rtcEngine?.setEnableSpeakerphone(isSpeakerOn)
+                                val next = !isSpeakerOn
+                                isSpeakerOn = next
+                                audioRoute = if (next) Constants.AUDIO_ROUTE_SPEAKERPHONE else Constants.AUDIO_ROUTE_EARPIECE
+                                lastSpeakerTapAt = getCurrentTimeMs()
+                                applyAndroidSpeakerphone(context, rtcEngine, next)
                             },
                             modifier = Modifier
                                 .size(48.dp)
@@ -830,7 +1014,7 @@ actual fun NativeCallUI(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "EyeField Voice Call",
+                                text = stringResource(Res.string.call_voice_title),
                                 color = Color.White.copy(alpha = 0.7f),
                                 fontSize = 12.sp
                             )
@@ -846,7 +1030,7 @@ actual fun NativeCallUI(
                     Spacer(modifier = Modifier.height(12.dp))
 
                     Text(
-                        text = if (isConnected) formatDuration(callDuration) else "Connecting...",
+                        text = if (isConnected) formatDuration(callDuration) else stringResource(Res.string.connecting_dots),
                         color = if (isConnected) Color(0xFF4ADE80) else Color(0xFFFBBF24),
                         fontSize = 20.sp,
                         fontWeight = FontWeight.Bold
@@ -914,21 +1098,21 @@ actual fun NativeCallUI(
 
                     Text(
                         text = if (isRemoteLeft) {
-                            "Call Ended"
+                            stringResource(Res.string.call_ended_label)
                         } else if (!isConnected) {
-                            "Connecting..."
+                            stringResource(Res.string.connecting_dots)
                         } else if (isMicMuted) {
-                            "Microphone Muted"
+                            stringResource(Res.string.call_mic_muted)
                         } else {
-                            "Voice Call Active"
+                            stringResource(Res.string.call_voice_active)
                         },
                         color = Color.White.copy(alpha = 0.65f),
                         fontSize = 16.sp
                     )
                 }
 
-                // Bottom: Action Control Dock
-                Surface(
+                // Bottom: Action Control Dock (no room for it in the picture-in-picture window)
+                if (!inPip) Surface(
                     shape = RoundedCornerShape(32.dp),
                     color = Color.White.copy(alpha = 0.08f),
                     border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
@@ -966,7 +1150,7 @@ actual fun NativeCallUI(
                             }
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = if (isMicMuted) "Unmute" else "Mute",
+                                text = stringResource(if (isMicMuted) Res.string.call_unmute else Res.string.call_mute),
                                 color = Color.White.copy(alpha = 0.8f),
                                 fontSize = 12.sp
                             )
@@ -993,7 +1177,7 @@ actual fun NativeCallUI(
                             }
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = "End Call",
+                                text = stringResource(Res.string.end_call),
                                 color = Color.White.copy(alpha = 0.8f),
                                 fontSize = 12.sp
                             )
@@ -1003,8 +1187,11 @@ actual fun NativeCallUI(
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             IconButton(
                                 onClick = {
-                                    isSpeakerOn = !isSpeakerOn
-                                    rtcEngine?.setEnableSpeakerphone(isSpeakerOn)
+                                    val next = !isSpeakerOn
+                                    isSpeakerOn = next
+                                    audioRoute = if (next) Constants.AUDIO_ROUTE_SPEAKERPHONE else Constants.AUDIO_ROUTE_EARPIECE
+                                    lastSpeakerTapAt = getCurrentTimeMs()
+                                    applyAndroidSpeakerphone(context, rtcEngine, next)
                                 },
                                 modifier = Modifier
                                     .size(60.dp)
@@ -1067,4 +1254,116 @@ private fun SignalBars(quality: Int, modifier: Modifier = Modifier) {
             )
         }
     }
+}
+
+/** True while a regular phone call is ringing or in progress on this device. */
+private fun isPhoneCallActive(context: android.content.Context, audioManager: android.media.AudioManager?): Boolean {
+    val mode = audioManager?.mode
+    if (mode == android.media.AudioManager.MODE_IN_CALL || mode == android.media.AudioManager.MODE_RINGTONE) return true
+    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R &&
+        mode == android.media.AudioManager.MODE_CALL_SCREENING
+    ) return true
+    // Not TelephonyManager.callState: it also counts EyeField's own (system-registered) call,
+    // which would put every call on hold. MODE_IN_CALL is only used by real phone calls.
+    return false
+}
+
+/** Small draggable video window shown while a video call is minimized. Tap to go back to the call. */
+@Composable
+private fun MiniVideoWindow(
+    rtcEngine: RtcEngine?,
+    remoteUid: Int?,
+    localVideoView: TextureView?,
+    otherUserName: String,
+    statusText: String,
+    onExpand: () -> Unit,
+    onHangUp: () -> Unit
+) {
+    var offset by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+    Box(modifier = Modifier.fillMaxSize()) {
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .statusBarsPadding()
+                .padding(top = 12.dp, end = 12.dp)
+                .offset { androidx.compose.ui.unit.IntOffset(offset.x.toInt(), offset.y.toInt()) }
+                .pointerInput(Unit) {
+                    detectDragGestures { change, drag ->
+                        change.consume()
+                        offset += drag
+                    }
+                }
+                .size(width = 120.dp, height = 172.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .border(1.5.dp, Color.White.copy(alpha = 0.6f), RoundedCornerShape(16.dp))
+                .background(Color(0xFF1E293B))
+                .clickable(onClick = onExpand)
+        ) {
+            when {
+                remoteUid != null -> key(rtcEngine, remoteUid) {
+                    AndroidView(
+                        factory = { ctx ->
+                            TextureView(ctx).also { view ->
+                                rtcEngine?.setupRemoteVideo(VideoCanvas(view, VideoCanvas.RENDER_MODE_HIDDEN, remoteUid))
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+                localVideoView != null -> AndroidView(
+                    factory = {
+                        (localVideoView.parent as? android.view.ViewGroup)?.removeView(localVideoView)
+                        rtcEngine?.setupLocalVideo(
+                            VideoCanvas(localVideoView, VideoCanvas.RENDER_MODE_HIDDEN, 0).apply {
+                                mirrorMode = Constants.VIDEO_MIRROR_MODE_AUTO
+                            }
+                        )
+                        localVideoView
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+                else -> Text(
+                    text = otherUserName.take(1).uppercase(),
+                    color = Color.White,
+                    fontSize = 40.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.align(Alignment.Center)
+                )
+            }
+            Text(
+                text = statusText,
+                color = Color.White,
+                fontSize = 11.sp,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(6.dp)
+                    .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 8.dp)
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFFEF4444))
+                    .clickable(onClick = onHangUp),
+                contentAlignment = Alignment.Center
+            ) {
+                Image(
+                    painter = painterResource(Res.drawable.telephone),
+                    contentDescription = "End Call",
+                    modifier = Modifier.size(18.dp).rotate(135f),
+                    colorFilter = ColorFilter.tint(Color.White)
+                )
+            }
+        }
+    }
+}
+
+private fun getCurrentTimeMs(): Long = android.os.SystemClock.elapsedRealtime()
+
+@Composable
+actual fun CallBackHandler(enabled: Boolean, onBack: () -> Unit) {
+    BackHandler(enabled = enabled, onBack = onBack)
 }

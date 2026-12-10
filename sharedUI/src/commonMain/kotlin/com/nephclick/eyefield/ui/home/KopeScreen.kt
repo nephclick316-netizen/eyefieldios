@@ -58,15 +58,55 @@ class KopeScreen : Screen {
         var selectedCountry by remember { mutableStateOf("") }
         var showCountryDropdown by remember { mutableStateOf(false) }
 
-        val goals = listOf(
-            "Getting more clients",
-            "Get more visible on social media",
-            "Company Branding",
-            "Custom Goal"
-        )
+        val isFr = com.nephclick.eyefield.utils.GlobalState.currentLanguage.value == "fr"
+        val customGoalOption = if (isFr) "Objectif personnalisé" else "Custom Goal"
+        val companyGoals = if (isFr) {
+            listOf(
+                "Obtenir plus de clients",
+                "Gagner en visibilité sur les réseaux sociaux",
+                "Image de marque de l'entreprise",
+                "Lancement de produit & ventes",
+                "Recrutement & partenariats",
+                customGoalOption
+            )
+        } else {
+            listOf(
+                "Getting more clients",
+                "Get more visible on social media",
+                "Company Branding",
+                "Product Launch & Sales",
+                "Recruiting & Partnerships",
+                customGoalOption
+            )
+        }
+        val personalGoals = if (isFr) {
+            listOf(
+                "Image de marque personnelle",
+                "Développer mon audience sur les réseaux sociaux",
+                "Promouvoir mes services en ligne / Freelance",
+                "Promouvoir mes produits ou créations",
+                "Évolution de carrière & réseautage",
+                customGoalOption
+            )
+        } else {
+            listOf(
+                "Personal Branding",
+                "Grow My Audience on Social Media",
+                "Promote My Online Services / Freelance",
+                "Promote My Products or Art",
+                "Career & Networking Growth",
+                customGoalOption
+            )
+        }
+        val activeGoals = if (selectedTabIndex == 0) companyGoals else personalGoals
         var selectedGoal by remember { mutableStateOf("") }
         var showGoalDropdown by remember { mutableStateOf(false) }
         var customGoal by remember { mutableStateOf("") }
+        LaunchedEffect(selectedTabIndex, isFr) {
+            if (selectedGoal.isNotBlank() && selectedGoal !in activeGoals) {
+                selectedGoal = ""
+            }
+        }
 
         var isSubmitting by remember { mutableStateOf(false) }
         var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -340,7 +380,7 @@ class KopeScreen : Screen {
                                 Box(modifier = Modifier.matchParentSize().clickable { showGoalDropdown = true })
                             }
 
-                            if (selectedGoal == "Custom Goal") {
+                            if (selectedGoal == customGoalOption) {
                                 OutlinedTextField(
                                     value = customGoal,
                                     onValueChange = { if (it.length <= 150) customGoal = it },
@@ -357,14 +397,50 @@ class KopeScreen : Screen {
                                 )
                             }
                         } else {
-                            OutlinedTextField(
-                                value = customGoal,
-                                onValueChange = { customGoal = it },
-                                label = { Text(stringResource(Res.string.what_is_campaign_goal)) },
-                                modifier = Modifier.fillMaxWidth().height(110.dp),
-                                maxLines = 5,
-                                shape = RoundedCornerShape(14.dp)
-                            )
+                            // Personal / Individual objectives dropdown (matching Company section)
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                                OutlinedTextField(
+                                    value = selectedGoal,
+                                    onValueChange = {},
+                                    readOnly = true,
+                                    enabled = false,
+                                    label = { Text(stringResource(Res.string.campaign_goal)) },
+                                    trailingIcon = {
+                                        Icon(
+                                            imageVector = AppIcons.ChevronDown,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    },
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        disabledTextColor = MaterialTheme.colorScheme.onSurface,
+                                        disabledBorderColor = MaterialTheme.colorScheme.outline,
+                                        disabledLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        disabledTrailingIconColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                    ),
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(14.dp)
+                                )
+                                Box(modifier = Modifier.matchParentSize().clickable { showGoalDropdown = true })
+                            }
+
+                            if (selectedGoal == customGoalOption) {
+                                OutlinedTextField(
+                                    value = customGoal,
+                                    onValueChange = { if (it.length <= 150) customGoal = it },
+                                    label = { Text(stringResource(Res.string.describe_custom_goal)) },
+                                    modifier = Modifier.fillMaxWidth().height(100.dp),
+                                    shape = RoundedCornerShape(14.dp),
+                                    maxLines = 4
+                                )
+                                Text(
+                                    "${customGoal.length}/150",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.align(Alignment.End)
+                                )
+                            }
                         }
 
                         val fillRequiredMsg = stringResource(Res.string.error_fill_all_fields)
@@ -378,12 +454,8 @@ class KopeScreen : Screen {
                                     isSubmitting = true
                                     errorMessage = null
                                     try {
-                                        val uid = Supabase.client.auth.currentSessionOrNull()?.user?.id ?: "guest"
-                                        val goalText = if (selectedTabIndex == 0) {
-                                            if (selectedGoal == "Custom Goal") customGoal else selectedGoal
-                                        } else {
-                                            customGoal
-                                        }
+                                        val uid = Supabase.currentUserId() ?: "guest"
+                                        val goalText = if (selectedGoal == customGoalOption) customGoal else selectedGoal
                                         // Include contact info so Admin Dashboard has complete applicant details
                                         val richDescription = buildString {
                                             if (goalText.isNotBlank()) append(goalText)
@@ -466,7 +538,7 @@ class KopeScreen : Screen {
         if (showGoalDropdown) {
             IosSlidingPicker(
                 title = stringResource(Res.string.campaign_goal),
-                items = goals,
+                items = activeGoals,
                 selectedItem = selectedGoal,
                 onItemSelected = { selectedGoal = it },
                 onDismissRequest = { showGoalDropdown = false }

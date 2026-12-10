@@ -49,6 +49,9 @@ class CallScreen(
     override fun Content() {
         val navigator = LocalNavigator.current
         val coroutineScope = rememberCoroutineScope()
+        val dismissCall: () -> Unit = {
+            if (CallOverlayManager.isCallActive) CallOverlayManager.dismiss() else navigator?.pop()
+        }
 
         var callState by remember {
             mutableStateOf(
@@ -63,10 +66,30 @@ class CallScreen(
         var appId by remember { mutableStateOf<String?>(null) }
         var roomName by remember { mutableStateOf(existingChannelName ?: "") }
         var currentCallLogId by remember { mutableStateOf(existingCallLogId) }
+        var isSpeakerOn by remember { mutableStateOf(isVideoCall) }
 
         val audioPlayer = remember { com.nephclick.eyefield.utils.AudioPlayer() }
         val currentUserId = remember {
-            com.nephclick.eyefield.Supabase.client.auth.currentSessionOrNull()?.user?.id ?: ""
+            com.nephclick.eyefield.Supabase.currentUserId() ?: ""
+        }
+
+        // Live call status from the server (Supabase Realtime): the other phone ringing, answering,
+        // declining or hanging up shows up instantly. A slower poll stays as a fallback.
+        val liveCallLogs = remember { mutableStateMapOf<String, com.nephclick.eyefield.models.CallLog>() }
+        LaunchedEffect(currentCallLogId) {
+            val id = currentCallLogId
+            if (id.isNullOrBlank()) return@LaunchedEffect
+            try {
+                com.nephclick.eyefield.Supabase.observeCallLog(id).collect { liveCallLogs[id] = it }
+            } catch (e: Exception) {
+                println("CallScreen: live call updates unavailable, polling only: ${e.message}")
+            }
+        }
+        /** Latest known state of the call: live update, or a server fetch every [POLL_EVERY_TICKS] ticks. */
+        suspend fun latestCallLog(id: String, tick: Int): com.nephclick.eyefield.models.CallLog? {
+            val live = liveCallLogs[id]
+            if (tick % POLL_EVERY_TICKS != 0) return live
+            return try { com.nephclick.eyefield.Supabase.fetchCallLogById(id) } catch (_: Exception) { null } ?: live
         }
 
         // Live remote hangup/cancel watcher even after call is accepted/connected
@@ -74,14 +97,16 @@ class CallScreen(
             val id = currentCallLogId ?: return@LaunchedEffect
             if (id.isBlank()) return@LaunchedEffect
             if (callState == "accepted" || callState == "connected") {
+                var tick = 0
                 while (callState == "accepted" || callState == "connected") {
-                    delay(1200)
+                    delay(TICK_MS)
+                    tick++
                     try {
-                        val latest = com.nephclick.eyefield.Supabase.fetchCallLogById(id)
+                        val latest = latestCallLog(id, tick)
                         if (latest != null && (latest.callStatus == "ended" || latest.callStatus == "declined" || latest.callStatus == "missed")) {
                             callState = "ended"
                             audioPlayer.stop()
-                            navigator?.pop()
+                            dismissCall()
                             break
                         }
                     } catch (_: Exception) {}
@@ -100,20 +125,18 @@ class CallScreen(
                         else -> "ended"
                     }
                     callState = "ended"
-                    currentCallLogId?.let { logId ->
-                        @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
-                        kotlinx.coroutines.GlobalScope.launch {
-                            try {
-                                com.nephclick.eyefield.Supabase.updateCallLog(
-                                    logId,
-                                    com.nephclick.eyefield.models.CallLogUpdate(
-                                        callStatus = finalStatus,
-                                        endedAt = com.nephclick.eyefield.models.getIsoTimestamp()
-                                    )
-                                )
-                            } catch (e: Exception) {
-                                e.printStackTrace()
-                            }
+                    val logIdSnapshot = currentCallLogId
+                    val roomSnapshot = roomName
+                    @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
+                    kotlinx.coroutines.GlobalScope.launch {
+                        try {
+                            com.nephclick.eyefield.Supabase.cancelCallByIdOrChannel(
+                                callLogId = logIdSnapshot,
+                                channelName = roomSnapshot,
+                                finalStatus = finalStatus
+                            )
+                        } catch (e: Exception) {
+                            e.printStackTrace()
                         }
                     }
                 }
@@ -124,8 +147,9 @@ class CallScreen(
         LaunchedEffect(currentUserId) {
             if (currentUserId.isEmpty()) return@LaunchedEffect
             if (!isIncoming) {
-                // Play ringing sound for caller
-                audioPlayer.play("dragon_studio_phone_ringing.mp3", isRingtone = true)
+                // Waiting tone for the caller, on the call audio channel so the speaker button moves it
+                audioPlayer.playCallTone("dragon_studio_phone_ringing.mp3", speakerOn = isSpeakerOn)
+                com.nephclick.eyefield.utils.CallIntentBridge.systemCallHooks?.onSpeakerChanged(isSpeakerOn)
 
                 // Caller: create channel and DB call log
                 if (roomName.isBlank()) {
@@ -135,13 +159,18 @@ class CallScreen(
                     callerId = currentUserId,
                     receiverId = otherUser.id,
                     callType = if (isVideoCall) "video" else "voice",
-                    callStatus = "ringing",
+                    // "initiated" = not delivered yet (shows "Calling..."). The other phone switches it to
+                    // "ringing" as soon as it receives the call (shows "Ringing...").
+                    callStatus = "initiated",
                     channelName = roomName
                 )
 
                 val created = com.nephclick.eyefield.Supabase.createCallLog(newLog)
                 if (created != null) {
                     currentCallLogId = created.id
+                    com.nephclick.eyefield.utils.CallIntentBridge.systemCallHooks?.onOutgoingCallStarted(
+                        created.id, otherUser.displayName(), isVideoCall
+                    )
                     // Send FCM push to wake receiver's device
                     val callerProfile = com.nephclick.eyefield.Supabase.fetchProfile(currentUserId)
                     val callerDisplayName = callerProfile?.displayName() ?: "Someone"
@@ -157,9 +186,11 @@ class CallScreen(
                     // Poll until accepted, declined, or 60-second timeout (Signal-fast response)
                     var elapsedMs = 0L
                     val timeoutMs = 60_000L
+                    var tick = 0
                     while (callState == "calling" || callState == "ringing") {
-                        delay(800)
-                        elapsedMs += 800
+                        delay(TICK_MS)
+                        elapsedMs += TICK_MS
+                        tick++
                         if (elapsedMs >= timeoutMs) {
                             callState = "ended"
                             audioPlayer.stop()
@@ -169,14 +200,16 @@ class CallScreen(
                                     com.nephclick.eyefield.models.CallLogUpdate(callStatus = "missed")
                                 )
                             } catch (e: Exception) { e.printStackTrace() }
-                            navigator?.pop()
+                            dismissCall()
                             break
                         }
 
                         try {
-                            val updated = com.nephclick.eyefield.Supabase.fetchCallLogById(created.id)
+                            val updated = latestCallLog(created.id, tick)
                             if (updated != null) {
                                 when (updated.callStatus) {
+                                    // The other phone is online and ringing
+                                    "ringing" -> if (callState == "calling") callState = "ringing"
                                     "accepted" -> {
                                         callState = "connected"
                                         audioPlayer.stop()
@@ -200,7 +233,7 @@ class CallScreen(
                                     "declined", "missed", "ended" -> {
                                         callState = "ended"
                                         audioPlayer.stop()
-                                        navigator?.pop()
+                                        dismissCall()
                                         break
                                     }
                                 }
@@ -212,7 +245,7 @@ class CallScreen(
                 } else {
                     callState = "failed"
                     audioPlayer.stop()
-                    navigator?.pop()
+                    dismissCall()
                 }
             } else {
                 // Incoming call — resolve channel name
@@ -264,27 +297,157 @@ class CallScreen(
                         callState = "failed"
                     }
                 } else {
+                    // First verify the caller hasn't ALREADY cancelled before we even start ringing!
+                    val preCheck = try {
+                        val idNow = currentCallLogId
+                        if (!idNow.isNullOrBlank()) com.nephclick.eyefield.Supabase.fetchCallLogById(idNow)
+                        else com.nephclick.eyefield.Supabase.fetchLatestCallLogByChannel(roomName)
+                    } catch (_: Exception) { null }
+                    if (preCheck != null && preCheck.callStatus in listOf("missed", "ended", "declined", "cancelled")) {
+                        callState = "ended"
+                        audioPlayer.stop()
+                        dismissCall()
+                        return@LaunchedEffect
+                    }
+
                     // Play ringing sound
                     audioPlayer.play("soynoviembre_classic_phone_ringtone.mp3", isRingtone = true)
 
-                    // Poll while ringing to see if caller cancelled (fast 800ms)
+                    // Tell the caller this phone is ringing ("Calling..." becomes "Ringing..." on their side)
+                    currentCallLogId?.let { com.nephclick.eyefield.Supabase.markCallRinging(it) }
+                    // Watch for the caller cancelling while ringing (direct 1s server check by id OR channel)
                     while (callState == "ringing") {
-                        delay(800)
-                        currentCallLogId?.let { id ->
-                            try {
-                                val updated = com.nephclick.eyefield.Supabase.fetchCallLogById(id)
-                                if (updated != null && (updated.callStatus == "missed" || updated.callStatus == "ended" || updated.callStatus == "declined")) {
-                                    callState = "ended"
-                                    audioPlayer.stop()
-                                    navigator?.pop()
-                                }
-                            } catch (e: Exception) {
-                                println("ERROR CallScreen: Receiver poll error: ${e.message}")
+                        delay(1000L)
+                        try {
+                            val idNow = currentCallLogId
+                            val live = if (!idNow.isNullOrBlank()) liveCallLogs[idNow] else null
+                            val updated = if (live != null && live.callStatus in listOf("missed", "ended", "declined", "cancelled")) {
+                                live
+                            } else if (!idNow.isNullOrBlank()) {
+                                com.nephclick.eyefield.Supabase.fetchCallLogById(idNow)
+                            } else {
+                                com.nephclick.eyefield.Supabase.fetchLatestCallLogByChannel(roomName)
                             }
+                            if (updated != null && updated.callStatus in listOf("missed", "ended", "declined", "cancelled")) {
+                                callState = "ended"
+                                audioPlayer.stop()
+                                dismissCall()
+                                break
+                            }
+                        } catch (e: Exception) {
+                            println("ERROR CallScreen: Receiver poll error: ${e.message}")
                         }
                     }
                 }
             }
+        }
+
+        // Accepting an incoming call (Accept button, or the phone system: Bluetooth headset, car, watch)
+        val acceptIncomingCall: () -> Unit = {
+            if (callState == "ringing") {
+                callState = "accepted"
+                audioPlayer.stop()
+                coroutineScope.launch {
+                    val id = currentCallLogId
+                    if (id != null) {
+                        try {
+                            com.nephclick.eyefield.Supabase.updateCallLog(
+                                id,
+                                com.nephclick.eyefield.models.CallLogUpdate(
+                                    callStatus = "accepted",
+                                    startedAt = com.nephclick.eyefield.models.getIsoTimestamp()
+                                )
+                            )
+                        } catch (e: Exception) {
+                            println("ERROR CallScreen: updateCallLog accepted failed: ${e.message}")
+                        }
+                    }
+                    val uid = if (currentUserId.isNotEmpty()) currentUserId else {
+                        com.nephclick.eyefield.Supabase.currentUserId() ?: ""
+                    }
+                    if (uid.isEmpty()) {
+                        callState = "failed"
+                        return@launch
+                    }
+                    var effectiveRoomName = roomName
+                    if (effectiveRoomName.isBlank() && id != null) {
+                        try {
+                            val log = com.nephclick.eyefield.Supabase.fetchCallLogById(id)
+                            if (log != null && log.channelName.isNotBlank()) {
+                                effectiveRoomName = log.channelName
+                                roomName = effectiveRoomName
+                            }
+                        } catch (e: Exception) {
+                            println("ERROR CallScreen: Failed to resolve roomName: ${e.message}")
+                        }
+                    }
+                    if (effectiveRoomName.isBlank()) {
+                        effectiveRoomName = com.nephclick.eyefield.Supabase.generateChannelName(otherUser.id, uid)
+                        roomName = effectiveRoomName
+                    }
+
+                    for (attempt in 1..3) {
+                        val tk = com.nephclick.eyefield.Supabase.getAgoraToken(effectiveRoomName, uid)
+                        if (tk != null && tk.token.isNotBlank() && tk.appId.isNotBlank()) {
+                            token = tk.token
+                            appId = tk.appId
+                            break
+                        }
+                        delay(600)
+                    }
+                    if (token == null) {
+                        println("ERROR CallScreen: Agora token null or blank for receiver")
+                        callState = "failed"
+                    }
+                }
+            }
+        }
+
+        // ===== Phone system integration (Android Telecom; no-op where not supported) =====
+        val callKeyForSystem = currentCallLogId
+        DisposableEffect(callKeyForSystem) {
+            val key = callKeyForSystem
+            if (!key.isNullOrBlank()) {
+                com.nephclick.eyefield.utils.CallIntentBridge.visibleCallKeys.value += key
+                if (isIncoming && callState == "ringing") {
+                    com.nephclick.eyefield.utils.CallIntentBridge.systemCallHooks?.onIncomingCallRinging(
+                        key, otherUser.id, otherUser.displayName(), roomName, isVideoCall
+                    )
+                }
+            }
+            onDispose {
+                if (!key.isNullOrBlank()) {
+                    com.nephclick.eyefield.utils.CallIntentBridge.visibleCallKeys.value -= key
+                    com.nephclick.eyefield.utils.CallIntentBridge.systemCallHooks?.onCallEnded(key)
+                }
+            }
+        }
+        LaunchedEffect(token, callKeyForSystem) {
+            val key = callKeyForSystem
+            if (token != null && !key.isNullOrBlank()) {
+                com.nephclick.eyefield.utils.CallIntentBridge.systemCallHooks?.onCallConnected(key, isVideoCall)
+            }
+        }
+        LaunchedEffect(Unit) {
+            com.nephclick.eyefield.utils.CallIntentBridge.systemCallActions.collect { action ->
+                if (action.callKey != currentCallLogId) return@collect
+                when (action) {
+                    is com.nephclick.eyefield.utils.CallIntentBridge.SystemCallAction.Answer -> acceptIncomingCall()
+                    // Hung up from a headset/car/watch, or the system ended it. Disposing the screen
+                    // records the right status (ended / declined / missed).
+                    is com.nephclick.eyefield.utils.CallIntentBridge.SystemCallAction.HangUp -> {
+                        audioPlayer.stop()
+                        dismissCall()
+                    }
+                }
+            }
+        }
+
+        val isMinimized by CallOverlayManager.isMinimized.collectAsState()
+        // Back during "Calling…" / "Ringing" keeps the call going in a small bar instead of closing
+        // the app (which used to end the call). Once connected, NativeCallUI handles Back itself.
+        CallBackHandler(enabled = token == null && !isMinimized && CallOverlayManager.isCallActive) {
+            CallOverlayManager.minimize()
         }
 
         if (token != null && appId != null) {
@@ -298,6 +461,7 @@ class CallScreen(
                 isVideoCall = isVideoCall,
                 otherUserName = otherDisplayName,
                 otherUserAvatarUrl = otherUser.avatarUrl,
+                initialSpeakerOn = isSpeakerOn,
                 onCallEnded = {
                     currentCallLogId?.let { logId ->
                         @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
@@ -315,7 +479,42 @@ class CallScreen(
                             }
                         }
                     }
-                    navigator?.pop()
+                    dismissCall()
+                }
+            )
+        } else if (isMinimized) {
+            MinimizedCallBar(
+                otherUserName = otherUser.displayName(),
+                statusText = when (callState) {
+                    "ringing" -> stringResource(if (isIncoming) Res.string.call_incoming_short else Res.string.call_ringing)
+                    "accepted", "connected" -> stringResource(Res.string.connecting_dots)
+                    "failed" -> stringResource(Res.string.call_failed_short)
+                    else -> stringResource(Res.string.call_calling)
+                },
+                statusColor = Color(0xFFFBBF24),
+                onExpand = { CallOverlayManager.expand() },
+                onHangUp = {
+                    val logId = currentCallLogId
+                    val status = if (isIncoming) "declined" else "missed"
+                    callState = "ended"
+                    audioPlayer.stop()
+                    if (logId != null) {
+                        @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
+                        kotlinx.coroutines.GlobalScope.launch {
+                            try {
+                                com.nephclick.eyefield.Supabase.updateCallLog(
+                                    logId,
+                                    com.nephclick.eyefield.models.CallLogUpdate(
+                                        callStatus = status,
+                                        endedAt = com.nephclick.eyefield.models.getIsoTimestamp()
+                                    )
+                                )
+                            } catch (e: Exception) {
+                                e.printStackTrace()
+                            }
+                        }
+                    }
+                    dismissCall()
                 }
             )
         } else {
@@ -405,11 +604,13 @@ class CallScreen(
                         Text(
                             text = when (callState) {
                                 "ringing" -> if (isIncoming) {
-                                    if (isVideoCall) "Incoming Video Call..." else "Incoming Voice Call..."
+                                    stringResource(if (isVideoCall) Res.string.call_incoming_video else Res.string.call_incoming_voice)
                                 } else {
-                                    "Ringing..."
+                                    // The other phone received the call and is ringing
+                                    stringResource(Res.string.call_ringing)
                                 }
-                                "calling" -> if (isVideoCall) "Calling Video..." else "Calling..."
+                                // Not delivered yet (the other phone is offline / has no data)
+                                "calling" -> stringResource(if (isVideoCall) Res.string.call_calling_video else Res.string.call_calling)
                                 "failed" -> stringResource(Res.string.failed_to_connect)
                                 else -> stringResource(Res.string.connecting_dots)
                             },
@@ -480,101 +681,103 @@ class CallScreen(
                                                 }
                                             }
                                         }
-                                        navigator?.pop()
+                                        dismissCall()
                                     },
                                     modifier = Modifier
                                         .size(68.dp)
                                         .clip(CircleShape)
                                         .background(Color(0xFFEF4444))
                                 ) {
-                                    Image(
-                                        painter = painterResource(Res.drawable.telephone),
+                                    androidx.compose.material3.Icon(
+                                        imageVector = com.nephclick.eyefield.ui.components.AppIcons.Phone,
                                         contentDescription = "Decline",
-                                        modifier = Modifier.size(30.dp).rotate(135f),
-                                        colorFilter = ColorFilter.tint(Color.White)
+                                        tint = Color.White,
+                                        modifier = Modifier.size(30.dp).rotate(135f)
                                     )
                                 }
                                 Spacer(modifier = Modifier.height(8.dp))
-                                Text("Decline", color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
+                                Text(stringResource(Res.string.call_decline), color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
                             }
 
                             // Accept Button
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 IconButton(
-                                    onClick = {
-                                        callState = "accepted"
-                                        audioPlayer.stop()
-                                        coroutineScope.launch {
-                                            val id = currentCallLogId
-                                            if (id != null) {
-                                                try {
-                                                    com.nephclick.eyefield.Supabase.updateCallLog(
-                                                        id,
-                                                        com.nephclick.eyefield.models.CallLogUpdate(
-                                                            callStatus = "accepted",
-                                                            startedAt = com.nephclick.eyefield.models.getIsoTimestamp()
-                                                        )
-                                                    )
-                                                } catch (e: Exception) {
-                                                    println("ERROR CallScreen: updateCallLog accepted failed: ${e.message}")
-                                                }
-                                            }
-                                            val uid = if (currentUserId.isNotEmpty()) currentUserId else {
-                                                com.nephclick.eyefield.Supabase.client.auth.currentSessionOrNull()?.user?.id ?: ""
-                                            }
-                                            if (uid.isEmpty()) {
-                                                callState = "failed"
-                                                return@launch
-                                            }
-                                            var effectiveRoomName = roomName
-                                            if (effectiveRoomName.isBlank() && id != null) {
-                                                try {
-                                                    val log = com.nephclick.eyefield.Supabase.fetchCallLogById(id)
-                                                    if (log != null && log.channelName.isNotBlank()) {
-                                                        effectiveRoomName = log.channelName
-                                                        roomName = effectiveRoomName
-                                                    }
-                                                } catch (e: Exception) {
-                                                    println("ERROR CallScreen: Failed to resolve roomName: ${e.message}")
-                                                }
-                                            }
-                                            if (effectiveRoomName.isBlank()) {
-                                                effectiveRoomName = com.nephclick.eyefield.Supabase.generateChannelName(otherUser.id, uid)
-                                                roomName = effectiveRoomName
-                                            }
-
-                                            for (attempt in 1..3) {
-                                                val tk = com.nephclick.eyefield.Supabase.getAgoraToken(effectiveRoomName, uid)
-                                                if (tk != null && tk.token.isNotBlank() && tk.appId.isNotBlank()) {
-                                                    token = tk.token
-                                                    appId = tk.appId
-                                                    break
-                                                }
-                                                delay(600)
-                                            }
-                                            if (token == null) {
-                                                println("ERROR CallScreen: Agora token null or blank for receiver")
-                                                callState = "failed"
-                                            }
-                                        }
-                                    },
+                                    onClick = acceptIncomingCall,
                                     modifier = Modifier
                                         .size(68.dp)
                                         .clip(CircleShape)
                                         .background(Color(0xFF22C55E))
                                 ) {
-                                    Image(
-                                        painter = painterResource(if (isVideoCall) Res.drawable.video else Res.drawable.telephone),
+                                    androidx.compose.material3.Icon(
+                                        imageVector = if (isVideoCall) com.nephclick.eyefield.ui.components.AppIcons.VideoCam else com.nephclick.eyefield.ui.components.AppIcons.Phone,
                                         contentDescription = "Accept",
-                                        modifier = Modifier.size(30.dp),
+                                        tint = Color.White,
+                                        modifier = Modifier.size(30.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(stringResource(Res.string.call_accept), color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
+                            }
+
+                            // Speakerphone toggle while receiving (User B)
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                IconButton(
+                                    onClick = { isSpeakerOn = !isSpeakerOn },
+                                    modifier = Modifier
+                                        .size(60.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (isSpeakerOn) Color(0xFF3B82F6) else Color.White.copy(alpha = 0.16f)
+                                        )
+                                ) {
+                                    Image(
+                                        painter = painterResource(if (isSpeakerOn) Res.drawable.volume else Res.drawable.volume_mute),
+                                        contentDescription = "Speaker",
+                                        modifier = Modifier.size(26.dp),
                                         colorFilter = ColorFilter.tint(Color.White)
                                     )
                                 }
                                 Spacer(modifier = Modifier.height(8.dp))
-                                Text("Accept", color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
+                                Text(
+                                    text = if (isSpeakerOn) stringResource(Res.string.route_speaker) else stringResource(Res.string.route_earpiece),
+                                    color = Color.White.copy(alpha = 0.8f),
+                                    fontSize = 13.sp
+                                )
                             }
                         } else {
-                            // Outgoing Call End / Cancel Button
+                            // Outgoing Call: Speakerphone toggle (User A) + End / Cancel Button
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                IconButton(
+                                    onClick = {
+                                        isSpeakerOn = !isSpeakerOn
+                                        // Move the waiting tone between earpiece and loudspeaker right away
+                                        if (!isIncoming && (callState == "calling" || callState == "ringing")) {
+                                            audioPlayer.setCallToneSpeaker(isSpeakerOn)
+                                            com.nephclick.eyefield.utils.CallIntentBridge.systemCallHooks?.onSpeakerChanged(isSpeakerOn)
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .size(64.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (isSpeakerOn) Color(0xFF3B82F6) else Color.White.copy(alpha = 0.16f)
+                                        )
+                                ) {
+                                    Image(
+                                        painter = painterResource(if (isSpeakerOn) Res.drawable.volume else Res.drawable.volume_mute),
+                                        contentDescription = "Speaker",
+                                        modifier = Modifier.size(26.dp),
+                                        colorFilter = ColorFilter.tint(Color.White)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = if (isSpeakerOn) stringResource(Res.string.route_speaker) else stringResource(Res.string.route_earpiece),
+                                    color = Color.White.copy(alpha = 0.8f),
+                                    fontSize = 13.sp
+                                )
+                            }
+
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 IconButton(
                                     onClick = {
@@ -598,7 +801,7 @@ class CallScreen(
                                                 }
                                             }
                                         }
-                                        navigator?.pop()
+                                        dismissCall()
                                     },
                                     modifier = Modifier
                                         .size(72.dp)
@@ -614,7 +817,7 @@ class CallScreen(
                                 }
                                 Spacer(modifier = Modifier.height(8.dp))
                                 Text(
-                                    text = if (callState == "failed") "Close" else "End Call",
+                                    text = if (callState == "failed") stringResource(Res.string.call_close) else stringResource(Res.string.end_call),
                                     color = Color.White.copy(alpha = 0.8f),
                                     fontSize = 13.sp
                                 )
@@ -626,3 +829,8 @@ class CallScreen(
         }
     }
 }
+
+/** How often call loops wake up to check for a live status change. */
+private const val TICK_MS = 400L
+/** Server fetch every 5 ticks (2s), as a fallback when live updates are not connected. */
+private const val POLL_EVERY_TICKS = 5

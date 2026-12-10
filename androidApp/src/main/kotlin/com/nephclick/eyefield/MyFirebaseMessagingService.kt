@@ -42,7 +42,26 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
                 val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                 nm.cancel(NotificationHelper.CALL_NOTIFICATION_ID)
                 stopService(Intent(this, IncomingCallService::class.java))
+                val cancelledId = data["call_log_id"] ?: data["callLogId"] ?: ""
+                if (cancelledId.isNotBlank()) {
+                    com.nephclick.eyefield.telecom.TelecomHelper.endCall(cancelledId, android.telecom.DisconnectCause.MISSED)
+                } else {
+                    com.nephclick.eyefield.telecom.TelecomHelper.endAllRinging()
+                }
+            } else if (type == "app_notification") {
+                // Badge awarded, reaction, comment... (also listed under the Echoes bell)
+                NotificationHelper.showAppNotification(
+                    context = this,
+                    notificationId = data["notification_id"].orEmpty(),
+                    title = data["title"] ?: "EyeField",
+                    body = data["body"].orEmpty()
+                )
             } else if (type == "new_message" || type == "chat_message") {
+                // The message reached this phone: the sender sees two grey ticks ("delivered")
+                @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
+                kotlinx.coroutines.GlobalScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                    com.nephclick.eyefield.Supabase.markMessagesDelivered()
+                }
                 val senderName = data["sender_name"] ?: data["senderName"] ?: "EyeField"
                 val roomId = data["room_id"] ?: data["roomId"] ?: "general"
                 // Privacy Mode rooms never show message content on the lock screen / notification shade
@@ -74,7 +93,7 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
         @OptIn(DelicateCoroutinesApi::class)
         GlobalScope.launch(Dispatchers.IO) {
             try {
-                val userId = Supabase.client.auth.currentSessionOrNull()?.user?.id
+                val userId = Supabase.currentUserId()
                 if (userId != null) {
                     Supabase.saveFcmToken(userId, token)
                 }

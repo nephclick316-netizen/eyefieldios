@@ -36,18 +36,6 @@ const DataPrefetcher: React.FC<{ children: React.ReactNode }> = ({ children }) =
         },
       });
 
-      // Prefetch Chats (using chat_participants join)
-      await queryClient.prefetchQuery({
-        queryKey: ['chats', user.id],
-        queryFn: async () => {
-          const { data } = await supabase
-            .from('chat_rooms')
-            .select('*')
-            .or(`user1_id.eq.${user.id},user2_id.eq.${user.id}`);
-          return data;
-        },
-      });
-
       // Prefetch Calls
       await queryClient.prefetchQuery({
         queryKey: ['call_logs', user.id],
@@ -85,7 +73,6 @@ const DataPrefetcher: React.FC<{ children: React.ReactNode }> = ({ children }) =
     const interval = setInterval(() => {
       queryClient.invalidateQueries({ queryKey: ['echoes'] });
       queryClient.invalidateQueries({ queryKey: ['pulses'] });
-      queryClient.invalidateQueries({ queryKey: ['chats', user.id] });
       queryClient.invalidateQueries({ queryKey: ['call_logs', user.id] });
     }, 30000);
 

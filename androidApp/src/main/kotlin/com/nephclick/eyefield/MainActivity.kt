@@ -58,7 +58,16 @@ class MainActivity : ComponentActivity() {
             LanguageSettings(this).getLanguage()
         } catch (_: Throwable) {}
 
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = androidx.activity.SystemBarStyle.auto(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.TRANSPARENT
+            ),
+            navigationBarStyle = androidx.activity.SystemBarStyle.auto(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.TRANSPARENT
+            )
+        )
         super.onCreate(savedInstanceState)
 
         // Setup global crash handler before starting background tasks:
@@ -80,6 +89,13 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        // Offline support: saved server data lives in files; track whether the phone is online
+        com.nephclick.eyefield.utils.OfflineStore.backend = com.nephclick.eyefield.utils.AndroidOfflineStore(this)
+        startNetworkMonitor()
+
+        // Register EyeField calls with Android's phone system (Telecom)
+        com.nephclick.eyefield.telecom.TelecomHelper.init(this)
+
         // Ensure call & message notification channels are ready immediately
         NotificationHelper.ensureCallChannel(this)
         NotificationHelper.ensureMessageChannel(this)
@@ -96,12 +112,15 @@ class MainActivity : ComponentActivity() {
             val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
             val isScreenOffOrLocked = !pm.isInteractive || km.isKeyguardLocked
 
-            NotificationHelper.wakeScreen(this@MainActivity, 45_000L)
-            runOnUiThread {
-                enableLockScreenDisplay()
+            if (isScreenOffOrLocked) {
+                NotificationHelper.wakeScreen(this@MainActivity, 45_000L)
+                runOnUiThread {
+                    enableLockScreenDisplay()
+                }
             }
 
-            if (isScreenOffOrLocked || !isActivityResumed) {
+            val preferPopupNotification = com.nephclick.eyefield.utils.PersistentCache.getString("incoming_call_display_style") == "popup"
+            if (isScreenOffOrLocked || !isActivityResumed || preferPopupNotification) {
                 NotificationHelper.wakeAndShowIncomingCall(
                     context = applicationContext,
                     roomName = callData.roomName,
@@ -122,6 +141,8 @@ class MainActivity : ComponentActivity() {
 
         handleSupabaseDeeplinkSafely(intent)
         handleCallIntent(intent)
+        handleOpenNotificationsIntent(intent)
+        handleAppDeepLink(intent)
 
         // Register FCM token with Supabase so this device can receive call notifications
         registerFcmToken()
@@ -140,6 +161,57 @@ class MainActivity : ComponentActivity() {
         setContent {
             App()
         }
+
+        // During a call, leaving the app (Home / app switcher) shrinks it into a picture-in-picture
+        // window instead of hiding it, so the call stays visible and keeps its camera and mic.
+        mainScope.launch {
+            com.nephclick.eyefield.ui.calls.CallOverlayManager.activeCall.collect { call ->
+                updatePictureInPictureParams(callActive = call != null)
+            }
+        }
+    }
+
+    private val supportsPictureInPicture: Boolean
+        get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+
+    private fun buildPictureInPictureParams(callActive: Boolean): android.app.PictureInPictureParams? {
+        if (!supportsPictureInPicture) return null
+        val builder = android.app.PictureInPictureParams.Builder()
+            .setAspectRatio(android.util.Rational(9, 16))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Android 12+: the system animates into PiP on the Home gesture by itself
+            builder.setAutoEnterEnabled(callActive)
+            builder.setSeamlessResizeEnabled(false)
+        }
+        return builder.build()
+    }
+
+    private fun updatePictureInPictureParams(callActive: Boolean) {
+        try {
+            buildPictureInPictureParams(callActive)?.let { setPictureInPictureParams(it) }
+        } catch (t: Throwable) {
+            android.util.Log.w("MainActivity", "PiP params not applied: ${t.message}")
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        // Android 8-11 have no auto-enter: enter picture-in-picture manually when leaving mid-call
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S &&
+            com.nephclick.eyefield.ui.calls.CallOverlayManager.isCallActive
+        ) {
+            try {
+                buildPictureInPictureParams(callActive = true)?.let { enterPictureInPictureMode(it) }
+            } catch (t: Throwable) {
+                android.util.Log.w("MainActivity", "Could not enter PiP: ${t.message}")
+            }
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: android.content.res.Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        com.nephclick.eyefield.ui.calls.CallOverlayManager.setInPictureInPicture(isInPictureInPictureMode)
     }
 
     override fun onResume() {
@@ -155,7 +227,59 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
+    private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
+    private var lastShownOnline: Boolean? = null
+
+    /**
+     * Feeds NetworkMonitor and shows "You're offline" / "Back online". Offline, the app keeps showing
+     * the data saved on the phone; back online, screens refresh on their next sync.
+     */
+    private fun startNetworkMonitor() {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return
+        fun hasInternet(): Boolean {
+            val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+            // Not NET_CAPABILITY_VALIDATED: Android's validation (a test request to Google) fails on
+            // some networks, ISPs, VPNs and private DNS even though the internet works, which made
+            // the app think it was offline and queue taps (applause, reactions) instead of sending them.
+            return caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }
+        fun update() {
+            val online = hasInternet()
+            com.nephclick.eyefield.utils.NetworkMonitor.setOnline(online)
+            runOnUiThread {
+                val previous = lastShownOnline
+                lastShownOnline = online
+                // No message at app start when online; always tell the user when they lose or regain internet
+                if (previous == null && online) return@runOnUiThread
+                if (previous == online) return@runOnUiThread
+                android.widget.Toast.makeText(
+                    this,
+                    getString(if (online) R.string.network_back_online else R.string.network_offline),
+                    if (online) android.widget.Toast.LENGTH_SHORT else android.widget.Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+        val callback = object : android.net.ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: android.net.Network) = update()
+            override fun onLost(network: android.net.Network) = update()
+            override fun onCapabilitiesChanged(network: android.net.Network, caps: android.net.NetworkCapabilities) = update()
+            override fun onUnavailable() = update()
+        }
+        try {
+            cm.registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        } catch (t: Throwable) {
+            android.util.Log.w("MainActivity", "Network monitor unavailable: ${t.message}")
+        }
+        update()
+    }
+
     override fun onDestroy() {
+        networkCallback?.let { cb ->
+            try {
+                (getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager)?.unregisterNetworkCallback(cb)
+            } catch (_: Throwable) {}
+        }
         backgroundCallWatchJob?.cancel()
         backgroundScope.cancel()
         mainScope.cancel()
@@ -204,7 +328,7 @@ class MainActivity : ComponentActivity() {
 
                     // Poll actively when screen is off, locked, or activity is in the background
                     if (isScreenOffOrLocked || !isActivityResumed) {
-                        val currentUserId = Supabase.client.auth.currentSessionOrNull()?.user?.id
+                        val currentUserId = Supabase.currentUserId()
                         if (!currentUserId.isNullOrEmpty()) {
                             val pendingCalls = Supabase.fetchPendingCallsForUser(currentUserId)
                             if (pendingCalls.isNotEmpty()) {
@@ -288,7 +412,7 @@ class MainActivity : ComponentActivity() {
         val syncToken: (String) -> Unit = { tokenToSave ->
             backgroundScope.launch {
                 try {
-                    val userId = Supabase.client.auth.currentSessionOrNull()?.user?.id
+                    val userId = Supabase.currentUserId()
                     if (userId != null) {
                         if (Supabase.saveFcmToken(userId, tokenToSave)) {
                             prefs.edit().remove("pending_fcm_token").apply()
@@ -325,6 +449,56 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         handleSupabaseDeeplinkSafely(intent)
         handleCallIntent(intent)
+        handleOpenNotificationsIntent(intent)
+        handleAppDeepLink(intent)
+    }
+
+    private fun handleAppDeepLink(intent: Intent?) {
+        val uri = intent?.data ?: return
+        val scheme = uri.scheme?.lowercase() ?: return
+        val host = uri.host?.lowercase() ?: ""
+        val segments = uri.pathSegments.orEmpty()
+        try {
+            when {
+                // https://eyefield.pro/product/<id> or https://www.eyefield.pro/product/<id>
+                (scheme == "https" || scheme == "http") && segments.size >= 2 && segments[0].equals("product", ignoreCase = true) -> {
+                    val productId = segments[1].trim()
+                    if (productId.isNotEmpty()) {
+                        com.nephclick.eyefield.utils.GlobalState.pendingProductDeepLinkId.value = productId
+                    }
+                }
+                // eyefield://product/<id>
+                scheme == "eyefield" && host == "product" && segments.isNotEmpty() -> {
+                    val productId = segments[0].trim()
+                    if (productId.isNotEmpty()) {
+                        com.nephclick.eyefield.utils.GlobalState.pendingProductDeepLinkId.value = productId
+                    }
+                }
+                // https://eyefield.pro/post/<id> or eyefield://post/<id>
+                (scheme == "https" || scheme == "http") && segments.size >= 2 && segments[0].equals("post", ignoreCase = true) -> {
+                    val postId = segments[1].trim()
+                    if (postId.isNotEmpty()) {
+                        com.nephclick.eyefield.utils.GlobalState.pendingPostDeepLinkId.value = postId
+                    }
+                }
+                scheme == "eyefield" && host == "post" && segments.isNotEmpty() -> {
+                    val postId = segments[0].trim()
+                    if (postId.isNotEmpty()) {
+                        com.nephclick.eyefield.utils.GlobalState.pendingPostDeepLinkId.value = postId
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            android.util.Log.w("MainActivity", "Deep link parse failed: ${t.message}")
+        }
+    }
+
+    /** Tapped an EyeField notification (badge, reaction...): open Echoes' notifications panel. */
+    private fun handleOpenNotificationsIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra("open_notifications", false) == true) {
+            intent.removeExtra("open_notifications")
+            com.nephclick.eyefield.utils.GlobalState.openNotificationsRequest.value = true
+        }
     }
 
     private fun handleCallIntent(intent: Intent?) {

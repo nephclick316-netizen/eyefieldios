@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { 
   User, Bell, Shield, Globe, Moon, LogOut, ChevronRight, 
   HelpCircle, Smartphone, Eye, Lock, Trash2, UserX,
-  Sparkles, MessageSquare, Mail, Info, CheckCircle2, XCircle
+  Sparkles, Mail, Info, CheckCircle2, XCircle
 } from "lucide-react";
 import { Switch } from "@/components/ui/switch";
 import { useUser } from "@/context/UserContext";
@@ -506,7 +506,7 @@ const Settings = () => {
 
                   <div className="space-y-4">
                     <h3 className="text-[10px] font-black text-muted-foreground uppercase tracking-[0.2em] ml-4">Contact Us</h3>
-                    <div className="grid grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 gap-3">
                       <Button 
                         variant="outline" 
                         onClick={() => window.location.href = "mailto:eyefieldholybusiness@gmail.com?subject=Support%20Request"}
@@ -514,17 +514,6 @@ const Settings = () => {
                       >
                         <Mail size={24} className="text-accent" />
                         <span className="font-bold text-xs">Email Support</span>
-                      </Button>
-                      <Button 
-                        variant="outline" 
-                        onClick={() => {
-                          navigate("/chat");
-                          setActiveSheet(null);
-                        }}
-                        className="h-24 rounded-3xl flex-col gap-2 border-white/10 hover:bg-white/5"
-                      >
-                        <MessageSquare size={24} className="text-accent" />
-                        <span className="font-bold text-xs">Live Chat</span>
                       </Button>
                     </div>
                   </div>

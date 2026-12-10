@@ -107,7 +107,7 @@ class IncomingCallService : Service() {
                 }
 
                 startRingingAndVibrating()
-                startCallStatusMonitor(callLogId)
+                startCallStatusMonitor(callLogId, roomName)
             }
 
             ACTION_ACCEPT_CALL -> {
@@ -151,6 +151,7 @@ class IncomingCallService : Service() {
                 stopRingingAndVibrating()
                 releaseWakeLock()
                 val callLogId = intent.getStringExtra(EXTRA_CALL_LOG_ID)
+                com.nephclick.eyefield.telecom.TelecomHelper.endCall(callLogId.orEmpty(), android.telecom.DisconnectCause.REJECTED)
                 if (!callLogId.isNullOrBlank()) {
                     @OptIn(DelicateCoroutinesApi::class)
                     GlobalScope.launch(Dispatchers.IO) {
@@ -223,17 +224,25 @@ class IncomingCallService : Service() {
         } catch (_: Throwable) {}
     }
 
-    private fun startCallStatusMonitor(callLogId: String) {
+    private fun startCallStatusMonitor(callLogId: String, roomName: String = "") {
         monitorJob?.cancel()
         monitorJob = serviceScope.launch {
             var elapsedMs = 0L
             while (isActive && elapsedMs < 50_000L) {
-                delay(1000L)
+                if (elapsedMs > 0L) delay(1000L)
                 elapsedMs += 1000L
-                if (callLogId.isNotBlank()) {
+                if (callLogId.isNotBlank() || roomName.isNotBlank()) {
                     try {
-                        val updated = com.nephclick.eyefield.Supabase.fetchCallLogById(callLogId)
-                        if (updated != null && updated.callStatus in listOf("missed", "ended", "declined", "accepted")) {
+                        val updated = if (callLogId.isNotBlank()) {
+                            com.nephclick.eyefield.Supabase.fetchCallLogById(callLogId)
+                        } else {
+                            com.nephclick.eyefield.Supabase.fetchLatestCallLogByChannel(roomName)
+                        }
+                        if (updated != null && updated.callStatus in listOf("missed", "ended", "declined", "cancelled", "accepted")) {
+                            if (updated.callStatus != "accepted") {
+                                // Caller hung up / call missed: remove it from the phone system too
+                                com.nephclick.eyefield.telecom.TelecomHelper.endCall(callLogId.ifBlank { updated.id }, android.telecom.DisconnectCause.MISSED)
+                            }
                             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                             nm.cancel(NotificationHelper.CALL_NOTIFICATION_ID)
                             stopSelf()
@@ -243,6 +252,7 @@ class IncomingCallService : Service() {
                 }
             }
             if (elapsedMs >= 50_000L) {
+                com.nephclick.eyefield.telecom.TelecomHelper.endCall(callLogId, android.telecom.DisconnectCause.MISSED)
                 if (callLogId.isNotBlank()) {
                     try {
                         com.nephclick.eyefield.Supabase.updateCallLog(

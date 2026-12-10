@@ -8,7 +8,7 @@ interface Call {
   caller_id: string;
   receiver_id: string;
   call_type: "voice" | "video";
-  call_status: "ringing" | "accepted" | "declined" | "missed" | "completed" | "busy";
+  call_status: "initiated" | "ringing" | "accepted" | "declined" | "missed" | "completed" | "ended" | "busy";
   channel_name: string;
 }
 
@@ -38,6 +38,16 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => { incomingCallRef.current = incomingCall; }, [incomingCall]);
   useEffect(() => { activeCallRef.current = activeCall; }, [activeCall]);
 
+  // Tells the caller this device received the call: their screen switches from "Calling" to "Ringing"
+  const acknowledgeRinging = (callId: string) => {
+    supabase
+      .from('call_logs')
+      .update({ call_status: 'ringing' })
+      .eq('id', callId)
+      .eq('call_status', 'initiated')
+      .then(() => {});
+  };
+
   useEffect(() => {
     if (!user?.id) return;
 
@@ -48,7 +58,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         .from('call_logs')
         .select('*')
         .eq('receiver_id', user.id)
-        .eq('call_status', 'ringing')
+        .in('call_status', ['initiated', 'ringing'])
         .order('created_at', { ascending: false })
         .limit(1)
         .maybeSingle();
@@ -56,6 +66,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (data && !error) {
         setIncomingCall(data as Call);
         setIsRinging(true);
+        acknowledgeRinging((data as Call).id);
       }
     }, 3000);
 
@@ -71,11 +82,12 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         },
         async (payload) => {
           const newCall = payload.new as Call;
-          if (payload.eventType === 'INSERT' && newCall.call_status === 'ringing') {
+          if (payload.eventType === 'INSERT' && (newCall.call_status === 'ringing' || newCall.call_status === 'initiated')) {
             setIncomingCall(newCall);
             setIsRinging(true);
+            acknowledgeRinging(newCall.id);
           } else if (payload.eventType === 'UPDATE') {
-            if (['completed', 'declined', 'missed'].includes(newCall.call_status)) {
+            if (['completed', 'ended', 'declined', 'missed'].includes(newCall.call_status)) {
               if (incomingCallRef.current?.id === newCall.id) {
                 setIncomingCall(null);
                 setIsRinging(false);
@@ -111,7 +123,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
           if (activeCallRef.current?.id === updatedCall.id || !activeCallRef.current) {
             if (updatedCall.call_status === 'accepted') {
               setActiveCall(updatedCall);
-            } else if (['completed', 'declined', 'busy', 'missed'].includes(updatedCall.call_status)) {
+            } else if (['completed', 'ended', 'declined', 'busy', 'missed'].includes(updatedCall.call_status)) {
               setActiveCall(null);
             }
           }
@@ -225,7 +237,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!callToEnd) return;
 
     // If the call was never accepted, mark it as missed
-    const finalStatus = callToEnd.call_status === 'ringing' ? 'missed' : 'completed';
+    const finalStatus = (callToEnd.call_status === 'ringing' || callToEnd.call_status === 'initiated') ? 'missed' : 'completed';
 
     await supabase
       .from('call_logs')

@@ -1,0 +1,13 @@
+<resources>
+    <string name="ongoing_calls_channel">Appels en cours</string>
+    <string name="ongoing_calls_channel_desc">Affiché pendant un appel EyeField</string>
+    <string name="ongoing_voice_call">Appel vocal en cours</string>
+    <string name="ongoing_video_call">Appel vidéo en cours</string>
+    <string name="hang_up">Raccrocher</string>
+    <string name="incoming_voice_call">Appel vocal entrant</string>
+    <string name="incoming_video_call">Appel vidéo entrant</string>
+    <string name="decline">Refuser</string>
+    <string name="accept">Accepter</string>
+    <string name="network_offline">Vous êtes hors ligne. Données enregistrées affichées.</string>
+    <string name="network_back_online">De retour en ligne</string>
+</resources>

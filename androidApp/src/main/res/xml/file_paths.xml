@@ -6,4 +6,6 @@
     <files-path name="files_root" path="."/>
     <external-cache-path name="ext_cache_root" path="."/>
     <external-files-path name="ext_files_root" path="."/>
+    <!-- EyeField media folder (videos, voice notes, documents), like WhatsApp's -->
+    <external-media-path name="eyefield_media" path="."/>
 </paths>

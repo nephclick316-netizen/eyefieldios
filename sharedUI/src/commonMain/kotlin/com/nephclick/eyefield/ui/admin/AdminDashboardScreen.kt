@@ -265,12 +265,17 @@ class AdminDashboardScreen : Screen {
     @Composable
     private fun UsersTab() {
         var users by remember { mutableStateOf<List<Profile>>(emptyList()) }
+        var appeals by remember { mutableStateOf<List<com.nephclick.eyefield.models.SuspensionAppeal>>(emptyList()) }
+        var searchQuery by remember { mutableStateOf("") }
+        var badgeTargetUser by remember { mutableStateOf<Profile?>(null) }
+        var suspendTargetUser by remember { mutableStateOf<Profile?>(null) }
         var isLoading by remember { mutableStateOf(true) }
         val coroutineScope = rememberCoroutineScope()
         val navigator = LocalNavigator.currentOrThrow
 
         LaunchedEffect(Unit) {
             users = Supabase.fetchAllProfiles()
+            appeals = Supabase.fetchSuspensionAppeals()
             isLoading = false
         }
 
@@ -281,39 +286,365 @@ class AdminDashboardScreen : Screen {
             return
         }
 
-        LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp)) {
-            items(users) { user ->
-                Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-                    Row(modifier = Modifier.padding(16.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f).clickable { navigator.push(ProfileScreen(user.id)) }) {
-                            Text(user.fullName ?: stringResource(Res.string.admin_unknown_user), fontWeight = FontWeight.Bold)
-                            Text(user.email, style = MaterialTheme.typography.bodyMedium, color = Color.Gray)
-                            Text("${stringResource(Res.string.admin_status)}${user.status.replaceFirstChar { it.uppercase() }}", color = if (user.status == "suspended") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
-                        }
-                        Column {
-                            Button(
-                                onClick = {
-                                    coroutineScope.launch {
-                                        val newStatus = if (user.status == "suspended") "active" else "suspended"
-                                        Supabase.updateUserStatus(user.id, newStatus)
-                                        users = Supabase.fetchAllProfiles() // refresh
-                                    }
+        // Suspend User with Reason Dropdown Dialog
+        suspendTargetUser?.let { target ->
+            val isFrAdmin = com.nephclick.eyefield.utils.GlobalState.currentLanguage.value == "fr"
+            val customOpt = if (isFrAdmin) "Raison personnalisée" else "Custom Reason"
+            val suspensionReasons = if (isFrAdmin) {
+                listOf(
+                    "Harcèlement, intimidation ou discours haineux",
+                    "Fraude, arnaque ou fausses annonces",
+                    "Spam, activité automatisée ou usurpation d'identité",
+                    "Contenu inapproprié, explicite ou violent",
+                    "Violation de la vie privée (doxxing)",
+                    "Compte mineur (moins de 18 ans)",
+                    "Violations répétées des conditions d'utilisation",
+                    "Activité suspecte ou compte compromis",
+                    customOpt
+                )
+            } else {
+                listOf(
+                    "Harassment, Bullying, or Hate Speech",
+                    "Fraud, Scam, or Fake Marketplace Listings",
+                    "Spam, Bot Activity, or Impersonation",
+                    "Inappropriate, Explicit, or Violent Content",
+                    "Privacy Violation or Sharing Personal Info",
+                    "Underage Account (Under 18 Policy Violation)",
+                    "Repeated Terms of Service Violations",
+                    "Suspicious or Compromised Account Activity",
+                    customOpt
+                )
+            }
+            var selectedReason by remember(target.id) { mutableStateOf(suspensionReasons.first()) }
+            var showReasonMenu by remember(target.id) { mutableStateOf(false) }
+            var customDetails by remember(target.id) { mutableStateOf("") }
+            var isWorking by remember(target.id) { mutableStateOf(false) }
+
+            AlertDialog(
+                onDismissRequest = { if (!isWorking) suspendTargetUser = null },
+                title = {
+                    Text(
+                        text = if (isFrAdmin) "Suspendre ${target.fullName ?: target.email}" else "Suspend ${target.fullName ?: target.email}",
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(
+                            text = if (isFrAdmin) {
+                                "Sélectionnez la raison de la suspension. L'utilisateur recevra une notification avec cette raison et pourra demander une révision."
+                            } else {
+                                "Select why this account is being suspended. The user will receive a notification with this reason and can request a review."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Box {
+                            OutlinedTextField(
+                                value = selectedReason,
+                                onValueChange = {},
+                                readOnly = true,
+                                label = { Text(if (isFrAdmin) "Raison de la suspension" else "Suspension Reason") },
+                                trailingIcon = {
+                                    Icon(
+                                        imageVector = com.nephclick.eyefield.ui.components.AppIcons.ChevronDown,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
                                 },
-                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .matchParentSize()
+                                    .clickable { showReasonMenu = true }
+                            )
+                            DropdownMenu(
+                                expanded = showReasonMenu,
+                                onDismissRequest = { showReasonMenu = false }
                             ) {
-                                Text(if (user.status == "suspended") stringResource(Res.string.admin_unsuspend) else stringResource(Res.string.admin_suspend))
+                                suspensionReasons.forEach { reason ->
+                                    DropdownMenuItem(
+                                        text = { Text(reason) },
+                                        onClick = {
+                                            selectedReason = reason
+                                            showReasonMenu = false
+                                        }
+                                    )
+                                }
                             }
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Button(
-                                onClick = {
+                        }
+                        OutlinedTextField(
+                            value = customDetails,
+                            onValueChange = { customDetails = it },
+                            label = {
+                                Text(
+                                    if (selectedReason == customOpt) {
+                                        if (isFrAdmin) "Décrivez la raison" else "Describe the reason"
+                                    } else {
+                                        if (isFrAdmin) "Note supplémentaire (optionnel)" else "Additional note (optional)"
+                                    }
+                                )
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            maxLines = 3,
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        enabled = !isWorking && (selectedReason != customOpt || customDetails.isNotBlank()),
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                        onClick = {
+                            isWorking = true
+                            coroutineScope.launch {
+                                val finalReason = if (selectedReason == customOpt) customDetails.trim() else selectedReason
+                                val extraNote = if (selectedReason == customOpt) null else customDetails.trim().takeIf { it.isNotBlank() }
+                                Supabase.suspendUserWithReason(target.id, finalReason, extraNote)
+                                users = Supabase.fetchAllProfiles()
+                                isWorking = false
+                                suspendTargetUser = null
+                            }
+                        }
+                    ) {
+                        Text(if (isFrAdmin) "Suspendre" else "Suspend", color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { if (!isWorking) suspendTargetUser = null }) {
+                        Text(stringResource(Res.string.cancel))
+                    }
+                }
+            )
+        }
+
+        val filteredUsers = remember(users, searchQuery) {
+            val q = searchQuery.trim()
+            if (q.isBlank()) users
+            else users.filter {
+                (it.fullName ?: "").contains(q, true) ||
+                    (it.username ?: "").contains(q, true) ||
+                    it.email.contains(q, true)
+            }
+        }
+
+        if (badgeTargetUser != null) {
+            val target = badgeTargetUser!!
+            AlertDialog(
+                onDismissRequest = { badgeTargetUser = null },
+                containerColor = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(22.dp),
+                title = { Text("Assign Badge — ${target.displayName()}", fontWeight = FontWeight.Bold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        com.nephclick.eyefield.ui.components.EyeFieldBadges.forEach { spec ->
+                            val isCurrent = target.badge.equals(spec.id, ignoreCase = true)
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (isCurrent) spec.color.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant,
+                                border = androidx.compose.foundation.BorderStroke(
+                                    if (isCurrent) 1.5.dp else 0.5.dp,
+                                    if (isCurrent) spec.color else MaterialTheme.colorScheme.outlineVariant
+                                ),
+                                modifier = Modifier.fillMaxWidth().clickable {
+                                    badgeTargetUser = null
                                     coroutineScope.launch {
-                                        Supabase.deleteProfile(user.id)
-                                        users = Supabase.fetchAllProfiles() // refresh
+                                        Supabase.updateUserBadge(target.id, spec.id)
+                                        users = Supabase.fetchAllProfiles()
+                                    }
+                                }
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp)) {
+                                    Text("${spec.symbol}  ${spec.label}", fontWeight = FontWeight.Bold, color = spec.color)
+                                    Text(spec.privilegeSummary, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                        if (!target.badge.isNullOrBlank()) {
+                            TextButton(
+                                onClick = {
+                                    badgeTargetUser = null
+                                    coroutineScope.launch {
+                                        Supabase.updateUserBadge(target.id, null)
+                                        users = Supabase.fetchAllProfiles()
                                     }
                                 },
-                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text(stringResource(Res.string.admin_delete))
+                                Text("Remove Badge", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { badgeTargetUser = null }) { Text(stringResource(Res.string.cancel)) }
+                }
+            )
+        }
+
+        Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("Search users by name, @username, or email...") },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            LazyColumn(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val pendingAppeals = appeals.filter { it.status == "pending" }
+                if (pendingAppeals.isNotEmpty()) {
+                    item(key = "pending_appeals_header") {
+                        Text(
+                            text = "Pending Suspension Appeals (${pendingAppeals.size})",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
+                        )
+                    }
+                    items(pendingAppeals, key = { "appeal_${it.id}" }) { appeal ->
+                        val appealUser = users.firstOrNull { it.id == appeal.userId }
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.28f))
+                        ) {
+                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = appealUser?.fullName ?: appealUser?.email ?: appeal.userId.take(8),
+                                        fontWeight = FontWeight.Bold,
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                    ) {
+                                        Text(
+                                            text = appeal.appealCategory,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                        )
+                                    }
+                                }
+                                if (!appeal.suspensionReason.isNullOrBlank()) {
+                                    Text(
+                                        text = "Original reason: ${appeal.suspensionReason}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Text(
+                                    text = "\"${appeal.message}\"",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    TextButton(
+                                        onClick = {
+                                            coroutineScope.launch {
+                                                Supabase.resolveSuspensionAppeal(appeal.id, appeal.userId, approve = false)
+                                                appeals = Supabase.fetchSuspensionAppeals()
+                                            }
+                                        }
+                                    ) {
+                                        Text("Reject", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
+                                    }
+                                    Spacer(Modifier.width(6.dp))
+                                    Button(
+                                        onClick = {
+                                            coroutineScope.launch {
+                                                Supabase.resolveSuspensionAppeal(appeal.id, appeal.userId, approve = true)
+                                                users = Supabase.fetchAllProfiles()
+                                                appeals = Supabase.fetchSuspensionAppeals()
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(12.dp)
+                                    ) {
+                                        Text("Approve & Unsuspend", color = Color.White, style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    item(key = "appeals_divider") {
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+                    }
+                }
+                items(filteredUsers, key = { it.id }) { user ->
+                    Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                        Row(modifier = Modifier.padding(14.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f).clickable { navigator.push(ProfileScreen(user.id)) }) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(user.fullName ?: stringResource(Res.string.admin_unknown_user), fontWeight = FontWeight.Bold)
+                                    com.nephclick.eyefield.ui.components.UserBadgeChip(badge = user.badge, showLabel = true)
+                                }
+                                Text(user.email, style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+                                Text(
+                                    "${stringResource(Res.string.admin_status)}${user.status.replaceFirstChar { it.uppercase() }}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (user.status == "suspended") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                                )
+                                if (user.status == "suspended" && !user.suspensionReason.isNullOrBlank()) {
+                                    Text(
+                                        text = "Reason: ${user.suspensionReason}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2
+                                    )
+                                }
+                            }
+                            Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                OutlinedButton(
+                                    onClick = { badgeTargetUser = user },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Text(if (user.badge.isNullOrBlank()) "Give Badge" else "Edit Badge", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    TextButton(
+                                        onClick = {
+                                            if (user.status == "suspended") {
+                                                coroutineScope.launch {
+                                                    Supabase.updateUserStatus(user.id, "active")
+                                                    users = Supabase.fetchAllProfiles()
+                                                }
+                                            } else {
+                                                suspendTargetUser = user
+                                            }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            if (user.status == "suspended") stringResource(Res.string.admin_unsuspend) else stringResource(Res.string.admin_suspend),
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            coroutineScope.launch {
+                                                Supabase.deleteProfile(user.id)
+                                                users = Supabase.fetchAllProfiles()
+                                            }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(stringResource(Res.string.admin_delete), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
                             }
                         }
                     }
@@ -324,15 +655,17 @@ class AdminDashboardScreen : Screen {
 
     @Composable
     private fun StatisticsTab() {
-        var usersCount by remember { mutableStateOf(0) }
+        var allUsers by remember { mutableStateOf<List<Profile>>(emptyList()) }
         var postsCount by remember { mutableStateOf(0) }
         var productsCount by remember { mutableStateOf(0) }
+        var visits by remember { mutableStateOf<List<AppVisit>>(emptyList()) }
         var isLoading by remember { mutableStateOf(true) }
 
         LaunchedEffect(Unit) {
-            usersCount = Supabase.fetchAllProfiles().size
+            allUsers = Supabase.fetchAllProfiles()
             postsCount = Supabase.fetchPosts().size
             productsCount = Supabase.fetchProducts().size
+            visits = Supabase.fetchAppVisits()
             isLoading = false
         }
 
@@ -343,34 +676,86 @@ class AdminDashboardScreen : Screen {
             return
         }
 
-        val maxCount = maxOf(usersCount, postsCount, productsCount, 1)
+        val nowMs = com.nephclick.eyefield.utils.getCurrentTimeMillis()
+        val oneDayMs = 86_400_000L
+        val sevenDaysMs = 7L * oneDayMs
 
-        LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+        val usersCount = allUsers.size
+        val badgedUsersCount = allUsers.count { !it.badge.isNullOrBlank() }
+        val newUsers7d = allUsers.count {
+            val ms = com.nephclick.eyefield.utils.parseIsoToEpochMillis(it.createdAt)
+            ms > 0L && (nowMs - ms) <= sevenDaysMs
+        }
+        val qualifiedVisits = visits.filter { it.durationSeconds >= 60 }
+        val visitsToday = qualifiedVisits.count {
+            val ms = com.nephclick.eyefield.utils.parseIsoToEpochMillis(it.createdAt)
+            ms > 0L && (nowMs - ms) <= oneDayMs
+        }
+        val returningVisits = qualifiedVisits.count { it.isReturning }
+        val returningUniqueUsers = qualifiedVisits.filter { it.isReturning }.mapNotNull { it.userId }.distinct().size
+        val firstTimeVisits = qualifiedVisits.count { !it.isReturning }
+        val maxCount = maxOf(usersCount, postsCount, productsCount, qualifiedVisits.size, 1)
+
+        LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             item {
                 Text(stringResource(Res.string.admin_app_statistics), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                Spacer(modifier = Modifier.height(24.dp))
+                Text("Only sessions ≥ 1 minute in the app are counted as qualified visits.", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
 
-                // Simple Bar Chart
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    StatBar("Users", usersCount, maxCount, MaterialTheme.colorScheme.primary)
-                    Spacer(modifier = Modifier.height(16.dp))
-                    StatBar("Posts", postsCount, maxCount, MaterialTheme.colorScheme.secondary)
-                    Spacer(modifier = Modifier.height(16.dp))
-                    StatBar("Products", productsCount, maxCount, MaterialTheme.colorScheme.tertiary)
+            // Visit & Retention KPI Grid
+            item {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    StatKpiCard("Qualified Visits", "${qualifiedVisits.size}", "≥ 1 min total", MaterialTheme.colorScheme.primary, Modifier.weight(1f))
+                    StatKpiCard("Visits Today", "$visitsToday", "Last 24 hours", Color(0xFF10B981), Modifier.weight(1f))
                 }
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    StatKpiCard("Returning Users", "$returningUniqueUsers", "$returningVisits return visits", Color(0xFF8B5CF6), Modifier.weight(1f))
+                    StatKpiCard("New Users (7d)", "$newUsers7d", "$firstTimeVisits 1st-time visits", Color(0xFFFF9800), Modifier.weight(1f))
+                }
+            }
 
-                Spacer(modifier = Modifier.height(32.dp))
+            item {
+                Spacer(modifier = Modifier.height(4.dp))
+                Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    StatBar("Total Users", usersCount, maxCount, MaterialTheme.colorScheme.primary)
+                    StatBar("Qualified Visits (≥1m)", qualifiedVisits.size, maxCount, Color(0xFF10B981))
+                    StatBar("Returning Visits (≥1m)", returningVisits, maxCount, Color(0xFF8B5CF6))
+                    StatBar("Echoes Posts", postsCount, maxCount, MaterialTheme.colorScheme.secondary)
+                    StatBar("Cascadea Products", productsCount, maxCount, Color(0xFFFF9800))
+                }
+            }
+
+            item {
                 Text(stringResource(Res.string.admin_detailed_metrics), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                Spacer(modifier = Modifier.height(8.dp))
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(16.dp)) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text("${stringResource(Res.string.admin_total_users)}$usersCount", fontWeight = FontWeight.Bold)
-                        Spacer(modifier = Modifier.height(4.dp))
+                        Text("Badged / Verified Users: $badgedUsersCount", fontWeight = FontWeight.SemiBold)
+                        Text("New Users (Last 7 Days): $newUsers7d", fontWeight = FontWeight.SemiBold)
+                        Text("Returning Users (≥1 min): $returningUniqueUsers ($returningVisits sessions)", fontWeight = FontWeight.SemiBold)
                         Text("${stringResource(Res.string.admin_total_echoes)}$postsCount", fontWeight = FontWeight.Bold)
-                        Spacer(modifier = Modifier.height(4.dp))
                         Text("${stringResource(Res.string.admin_total_products)}$productsCount", fontWeight = FontWeight.Bold)
                     }
                 }
+            }
+        }
+    }
+
+    @Composable
+    private fun StatKpiCard(title: String, value: String, subtitle: String, accent: Color, modifier: Modifier = Modifier) {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = accent.copy(alpha = 0.10f),
+            border = androidx.compose.foundation.BorderStroke(1.dp, accent.copy(alpha = 0.28f)),
+            modifier = modifier
+        ) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Text(title, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.SemiBold)
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(value, style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Black), color = accent)
+                Text(subtitle, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }
@@ -392,7 +777,11 @@ class AdminDashboardScreen : Screen {
         var productSearchQuery by remember { mutableStateOf("") }
         var allProducts by remember { mutableStateOf<List<Product>>(emptyList()) }
         var sellerNamesById by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
-        var selectedProduct by remember { mutableStateOf<Product?>(null) }
+        val selectedProducts = remember { mutableStateListOf<Product>() }
+        var campaignTitle by remember { mutableStateOf("") }
+        // Duration in hours (0 = Permanent / No auto-delete)
+        var selectedDurationHours by remember { mutableStateOf(24) }
+        val durationOptions = listOf(6 to "6h", 12 to "12h", 24 to "24h", 72 to "3 Days", 168 to "7 Days", 720 to "30 Days", 0 to "No Limit")
 
         var promoteToEndocard by remember { mutableStateOf(true) }
         var promoteToCascadeaBanner by remember { mutableStateOf(true) }
@@ -439,20 +828,31 @@ class AdminDashboardScreen : Screen {
                 Text(stringResource(Res.string.admin_create_promo_card), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                 Spacer(modifier = Modifier.height(8.dp))
 
-                // Search Product by Name or Seller Name
+                // Campaign Title
+                OutlinedTextField(
+                    value = campaignTitle,
+                    onValueChange = { campaignTitle = it },
+                    label = { Text("Promotion Campaign Title (e.g. Weekend Tech Deals)") },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    singleLine = true
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+
+                // Search Product by Name or Seller Name (multi-select!)
                 OutlinedTextField(
                     value = productSearchQuery,
                     onValueChange = { productSearchQuery = it },
-                    label = { Text(stringResource(Res.string.admin_search_product_or_seller)) },
+                    label = { Text("${stringResource(Res.string.admin_search_product_or_seller)} (${selectedProducts.size} selected)") },
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(14.dp),
                     singleLine = true
                 )
             }
 
-            // Matching products list
+            // Matching products list (tap to toggle multiple products under this banner!)
             items(matchingProducts, key = { it.id }) { prod ->
-                val isSel = selectedProduct?.id == prod.id
+                val isSel = selectedProducts.any { it.id == prod.id }
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = if (isSel) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surface,
@@ -460,9 +860,19 @@ class AdminDashboardScreen : Screen {
                         if (isSel) 1.5.dp else 0.5.dp,
                         if (isSel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
                     ),
-                    modifier = Modifier.fillMaxWidth().clickable { selectedProduct = prod }
+                    modifier = Modifier.fillMaxWidth().clickable {
+                        if (isSel) selectedProducts.removeAll { it.id == prod.id }
+                        else selectedProducts.add(prod)
+                    }
                 ) {
                     Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(
+                            checked = isSel,
+                            onCheckedChange = { checked ->
+                                if (checked && selectedProducts.none { it.id == prod.id }) selectedProducts.add(prod)
+                                else if (!checked) selectedProducts.removeAll { it.id == prod.id }
+                            }
+                        )
                         val thumb = prod.mediaUrls.firstOrNull()
                         if (!thumb.isNullOrBlank()) {
                             AsyncImage(
@@ -534,6 +944,29 @@ class AdminDashboardScreen : Screen {
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
+                // Display Duration / Auto Self-Delete Timer
+                Text("Banner Display Duration (auto-deletes after expiry)", fontWeight = FontWeight.Bold)
+                Spacer(modifier = Modifier.height(6.dp))
+                androidx.compose.foundation.lazy.LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(durationOptions) { (hrs, label) ->
+                        val sel = selectedDurationHours == hrs
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (sel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.clickable { selectedDurationHours = hrs }
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (sel) Color.White else MaterialTheme.colorScheme.onSurface,
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
                 OutlinedTextField(
                     value = country,
                     onValueChange = { country = it },
@@ -552,7 +985,16 @@ class AdminDashboardScreen : Screen {
                 }
                 Button(
                     onClick = {
-                        val chosen = selectedProduct ?: return@Button
+                        val chosenList = selectedProducts.toList()
+                        val primaryProd = chosenList.firstOrNull() ?: return@Button
+                        val finalTitle = campaignTitle.trim().ifBlank {
+                            if (chosenList.size > 1) "${primaryProd.name} + ${chosenList.size - 1} More Deals" else primaryProd.name
+                        }
+                        val expiresIso = if (selectedDurationHours > 0) {
+                            com.nephclick.eyefield.utils.formatEpochToIsoTimestamp(
+                                com.nephclick.eyefield.utils.getCurrentTimeMillis() + selectedDurationHours * 3_600_000L
+                            )
+                        } else null
                         coroutineScope.launch {
                             try {
                                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { isLoading = true; adminUploadProgress = 0f }
@@ -567,36 +1009,43 @@ class AdminDashboardScreen : Screen {
                                             kotlinx.coroutines.runBlocking { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { adminUploadProgress = pct } }
                                         }
                                     } else {
-                                        // Automatically reuse selected product's own image if no custom banner uploaded
-                                        chosen.mediaUrls.firstOrNull() ?: imageUrl.ifBlank { "https://via.placeholder.com/400x200" }
+                                        primaryProd.mediaUrls.firstOrNull() ?: imageUrl.ifBlank { "https://via.placeholder.com/400x200" }
                                     }
                                 }
-                                val targetLink = if (tapDestination == "profile") "profile:${chosen.sellerId}" else "product:${chosen.id}"
+                                val allSelectedIds = chosenList.map { it.id }
+                                val targetLink = if (tapDestination == "profile") "profile:${primaryProd.sellerId}" else "product:${primaryProd.id}"
                                 if (promoteToLimitedOffer) {
-                                    Supabase.setProductLimitedOffer(chosen.id, true)
+                                    allSelectedIds.forEach { pid -> Supabase.setProductLimitedOffer(pid, true) }
                                 }
                                 if (promoteToEndocard) {
                                     Supabase.createPromotionalCard(
                                         PromotionalCard(
-                                            title = chosen.name,
+                                            title = finalTitle,
                                             imageUrl = finalImageUrl,
                                             link = targetLink,
-                                            active = true
+                                            active = true,
+                                            productIds = allSelectedIds,
+                                            expiresAt = expiresIso
                                         )
                                     )
                                 }
                                 if (promoteToCascadeaBanner) {
                                     Supabase.createPromoCard(
                                         PromoCard(
+                                            title = finalTitle,
                                             imageUrl = finalImageUrl,
-                                            productId = if (tapDestination == "product") chosen.id else null,
+                                            productId = if (tapDestination == "product") primaryProd.id else null,
+                                            productIds = allSelectedIds,
                                             externalUrl = if (tapDestination == "profile") targetLink else null,
-                                            country = country
+                                            country = country,
+                                            expiresAt = expiresIso
                                         )
                                     )
                                 }
                                 showToast = true
                                 selectedImageBytes = null
+                                campaignTitle = ""
+                                selectedProducts.clear()
                                 allProducts = Supabase.fetchProducts()
                             } catch (e: Exception) {
                                 println("Promo publish failed: ${e.message}")
@@ -607,7 +1056,7 @@ class AdminDashboardScreen : Screen {
                     },
                     modifier = Modifier.fillMaxWidth().height(50.dp),
                     shape = RoundedCornerShape(24.dp),
-                    enabled = selectedProduct != null && !isLoading
+                    enabled = selectedProducts.isNotEmpty() && !isLoading
                 ) {
                     Text(stringResource(Res.string.admin_submit_promo_card), fontWeight = FontWeight.Bold)
                 }
@@ -661,14 +1110,26 @@ class AdminDashboardScreen : Screen {
     @Composable
     private fun ApiKeysTab() {
         var openRouterKey by remember { mutableStateOf("") }
+        var freeModel by remember { mutableStateOf("openrouter/free") }
+        var paidModel by remember { mutableStateOf("") }
+        var imageModel by remember { mutableStateOf("google/gemini-2.5-flash-image") }
         var googleApiKey by remember { mutableStateOf("") }
         var showToast by remember { mutableStateOf(false) }
+        var isTesting by remember { mutableStateOf(false) }
+        var testSuccess by remember { mutableStateOf<Boolean?>(null) }
+        var testResultMsg by remember { mutableStateOf<String?>(null) }
         var isLoading by remember { mutableStateOf(true) }
+        var saveFailed by remember { mutableStateOf(false) }
+        var aiUsage by remember { mutableStateOf<List<Supabase.AiUsageRow>>(emptyList()) }
         val coroutineScope = rememberCoroutineScope()
 
         LaunchedEffect(Unit) {
+            launch { aiUsage = Supabase.fetchAdminAiUsage(30) }
             val keys = Supabase.fetchApiKeys()
             openRouterKey = keys.openrouterKey ?: ""
+            freeModel = keys.freeModel?.ifBlank { "openrouter/free" } ?: "openrouter/free"
+            paidModel = keys.paidModel ?: ""
+            imageModel = keys.imageModel?.ifBlank { null } ?: "google/gemini-2.5-flash-image"
             googleApiKey = keys.googleApiKey ?: ""
             isLoading = false
         }
@@ -680,47 +1141,160 @@ class AdminDashboardScreen : Screen {
             return
         }
 
-        LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+        LazyColumn(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item {
                 Text(stringResource(Res.string.admin_api_keys_config), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                Spacer(modifier = Modifier.height(16.dp))
-                
-                Text(stringResource(Res.string.admin_openrouter_key), fontWeight = FontWeight.SemiBold)
                 Spacer(modifier = Modifier.height(8.dp))
+
+                Text(stringResource(Res.string.admin_openrouter_key), fontWeight = FontWeight.SemiBold)
+                Spacer(modifier = Modifier.height(4.dp))
                 OutlinedTextField(
                     value = openRouterKey,
-                    onValueChange = { openRouterKey = it },
+                    onValueChange = { openRouterKey = it; testResultMsg = null },
                     placeholder = { Text("sk-or-v1-...") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                Spacer(modifier = Modifier.height(24.dp))
+                Spacer(modifier = Modifier.height(12.dp))
+                Text("Free OpenRouter Model (everyday chat & fast Q&A)", fontWeight = FontWeight.SemiBold)
+                Spacer(modifier = Modifier.height(4.dp))
+                OutlinedTextField(
+                    value = freeModel,
+                    onValueChange = { freeModel = it },
+                    placeholder = { Text("openrouter/free") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
 
+                Spacer(modifier = Modifier.height(12.dp))
+                Text("Paid / Pro OpenRouter Model (deep shopping, comparisons & agentic tasks)", fontWeight = FontWeight.SemiBold)
+                Spacer(modifier = Modifier.height(4.dp))
+                OutlinedTextField(
+                    value = paidModel,
+                    onValueChange = { paidModel = it },
+                    placeholder = { Text("e.g. google/gemini-2.5-flash or openai/gpt-4o-mini") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                // Endocard's actions use tool calling; many free models can only chat
+                Text(
+                    stringResource(Res.string.admin_paid_model_hint),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 6.dp)
+                )
+
+                // "Try it on" / "See it in your space" pictures
+                Spacer(modifier = Modifier.height(12.dp))
+                OutlinedTextField(
+                    value = imageModel,
+                    onValueChange = { imageModel = it },
+                    label = { Text(stringResource(Res.string.admin_image_model)) },
+                    placeholder = { Text("google/gemini-2.5-flash-image") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    stringResource(Res.string.admin_image_model_hint),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 6.dp)
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+                // Live API Test Buttons
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            isTesting = true
+                            testResultMsg = null
+                            coroutineScope.launch {
+                                val (ok, msg) = com.nephclick.eyefield.utils.OpenRouterService.testApiKey(openRouterKey, freeModel)
+                                testSuccess = ok
+                                testResultMsg = msg
+                                isTesting = false
+                            }
+                        },
+                        enabled = !isTesting && openRouterKey.isNotBlank(),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(if (isTesting) "Testing..." else "Test Free API", fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            isTesting = true
+                            testResultMsg = null
+                            coroutineScope.launch {
+                                val target = paidModel.ifBlank { freeModel }
+                                val (ok, msg) = com.nephclick.eyefield.utils.OpenRouterService.testApiKey(openRouterKey, target)
+                                testSuccess = ok
+                                testResultMsg = msg
+                                isTesting = false
+                            }
+                        },
+                        enabled = !isTesting && openRouterKey.isNotBlank() && paidModel.isNotBlank(),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Test Paid API", fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                if (testResultMsg != null) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (testSuccess == true) Color(0xFF10B981).copy(alpha = 0.14f) else MaterialTheme.colorScheme.error.copy(alpha = 0.14f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = testResultMsg!!,
+                            color = if (testSuccess == true) Color(0xFF059669) else MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
                 Text(stringResource(Res.string.admin_google_api_key), fontWeight = FontWeight.SemiBold)
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(4.dp))
                 OutlinedTextField(
                     value = googleApiKey,
                     onValueChange = { googleApiKey = it },
                     placeholder = { Text("AIzaSy...") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                Spacer(modifier = Modifier.height(32.dp))
-                
+                Spacer(modifier = Modifier.height(20.dp))
                 Button(
                     onClick = {
                         coroutineScope.launch {
-                            Supabase.updateApiKeys(ApiKeys(
+                            val ok = Supabase.updateApiKeys(ApiKeys(
                                 id = 1,
-                                openrouterKey = openRouterKey.ifBlank { null },
-                                googleApiKey = googleApiKey.ifBlank { null }
+                                openrouterKey = openRouterKey.trim().ifBlank { null },
+                                googleApiKey = googleApiKey.trim().ifBlank { null },
+                                freeModel = freeModel.trim().ifBlank { "openrouter/free" },
+                                paidModel = paidModel.trim().ifBlank { null },
+                                imageModel = imageModel.trim().ifBlank { "google/gemini-2.5-flash-image" }
                             ))
-                            showToast = true
+                            // Before, a refused save still said "saved", which hid a broken table for months
+                            saveFailed = !ok
+                            showToast = ok
                         }
                     },
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().height(50.dp),
+                    shape = RoundedCornerShape(24.dp)
                 ) {
-                    Text(stringResource(Res.string.admin_save_api_keys))
+                    Text(stringResource(Res.string.admin_save_api_keys), fontWeight = FontWeight.Bold)
                 }
 
                 if (showToast) {
@@ -728,7 +1302,40 @@ class AdminDashboardScreen : Screen {
                         kotlinx.coroutines.delay(3000)
                         showToast = false
                     }
-                    Text(stringResource(Res.string.admin_api_keys_success), color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 16.dp))
+                    Text(stringResource(Res.string.admin_api_keys_success), color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 12.dp))
+                }
+                if (saveFailed) {
+                    Text(stringResource(Res.string.delete_failed), color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 12.dp))
+                }
+
+                // Who uses Endocard and how much (each agent step is one request; limit 150 per user per day)
+                Spacer(modifier = Modifier.height(28.dp))
+                Text(stringResource(Res.string.admin_ai_usage), fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
+                Spacer(modifier = Modifier.height(8.dp))
+                if (aiUsage.isEmpty()) {
+                    Text(stringResource(Res.string.admin_ai_usage_empty), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else {
+                    val total = aiUsage.sumOf { it.requests }
+                    Text("Total: $total", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    Spacer(modifier = Modifier.height(6.dp))
+                    aiUsage.take(50).forEach { row ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(row.name ?: row.username?.let { "@$it" } ?: row.userId.take(8), fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    stringResource(Res.string.admin_ai_usage_requests, row.requests.toString(), row.activeDays.toString()) +
+                                        if (row.images > 0) " · ${row.images} img" else "",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Text(row.lastDay ?: "", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 0.5.dp)
+                    }
                 }
             }
         }
@@ -991,7 +1598,18 @@ class AdminDashboardScreen : Screen {
                             Text("Maintenance Mode", fontWeight = FontWeight.Bold)
                             Text("Temporarily pause non-admin writes during upgrades", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
                         }
-                        Switch(checked = maintenanceMode, onCheckedChange = { maintenanceMode = it })
+                        Switch(
+                            checked = maintenanceMode,
+                            onCheckedChange = { maintenanceMode = it },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = MaterialTheme.colorScheme.primary,
+                                checkedBorderColor = MaterialTheme.colorScheme.primary,
+                                uncheckedThumbColor = Color.White,
+                                uncheckedTrackColor = Color(0xFF94A3B8),
+                                uncheckedBorderColor = Color(0xFF64748B)
+                            )
+                        )
                     }
                 }
             }
@@ -1002,7 +1620,18 @@ class AdminDashboardScreen : Screen {
                             Text("Endocard Virtual Companion", fontWeight = FontWeight.Bold)
                             Text("Enable or pause AI companion access globally", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
                         }
-                        Switch(checked = aiEnabled, onCheckedChange = { aiEnabled = it })
+                        Switch(
+                            checked = aiEnabled,
+                            onCheckedChange = { aiEnabled = it },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = MaterialTheme.colorScheme.primary,
+                                checkedBorderColor = MaterialTheme.colorScheme.primary,
+                                uncheckedThumbColor = Color.White,
+                                uncheckedTrackColor = Color(0xFF94A3B8),
+                                uncheckedBorderColor = Color(0xFF64748B)
+                            )
+                        )
                     }
                 }
             }

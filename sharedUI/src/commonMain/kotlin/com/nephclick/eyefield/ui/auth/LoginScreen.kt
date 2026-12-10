@@ -50,6 +50,7 @@ class LoginScreen : Screen {
         var confirmPassword by remember { mutableStateOf("") }
         var confirmPasswordVisible by remember { mutableStateOf(false) }
         var acceptedTerms by remember { mutableStateOf(false) }
+        var confirmedAdult by remember { mutableStateOf(false) }
         val coroutineScope = rememberCoroutineScope()
         var errorMessage by remember { mutableStateOf<String?>(null) }
         var isLoading by remember { mutableStateOf(false) }
@@ -254,7 +255,9 @@ class LoginScreen : Screen {
                                     text = stringResource(Res.string.forgot_password),
                                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                                     color = MaterialTheme.colorScheme.secondary,
-                                    modifier = Modifier.clickable { /* Forgot Password */ }
+                                    modifier = Modifier.clickable {
+                                        navigator.push(ForgotPasswordScreen(initialEmail = email.trim()))
+                                    }
                                 )
                             }
                         }
@@ -405,6 +408,29 @@ class LoginScreen : Screen {
                                     }
                                 )
                             }
+
+                            Spacer(modifier = Modifier.height(6.dp))
+
+                            val isFrAuth = com.nephclick.eyefield.utils.GlobalState.currentLanguage.value == "fr"
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.clickable { confirmedAdult = !confirmedAdult }
+                            ) {
+                                Checkbox(
+                                    checked = confirmedAdult,
+                                    onCheckedChange = { confirmedAdult = it },
+                                    colors = CheckboxDefaults.colors(
+                                        checkedColor = MaterialTheme.colorScheme.primary,
+                                        uncheckedColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = if (isFrAuth) "Je confirme avoir 18 ans ou plus" else "I confirm that I am 18 years or older",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
                         }
 
                         Spacer(modifier = Modifier.height(32.dp))
@@ -414,9 +440,96 @@ class LoginScreen : Screen {
                         val errorAccountBlockedDeleted = stringResource(Res.string.error_account_blocked_deleted)
                         val errorPasswordsNotMatch = stringResource(Res.string.error_passwords_not_match)
                         val errorAuthenticationFailed = stringResource(Res.string.error_authentication_failed)
+                        val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
+                        var failedAttempts by remember {
+                            mutableStateOf(com.nephclick.eyefield.utils.PersistentCache.getString("login_failed_attempts")?.toIntOrNull() ?: 0)
+                        }
+                        var lockoutUntilMs by remember {
+                            mutableStateOf(com.nephclick.eyefield.utils.PersistentCache.getString("login_lockout_until_ms")?.toLongOrNull() ?: 0L)
+                        }
+                        var showWrongCredDialog by remember { mutableStateOf(false) }
+                        var wrongCredDialogMsg by remember { mutableStateOf("") }
+                        var nowMs by remember { mutableStateOf(com.nephclick.eyefield.utils.getCurrentTimeMillis()) }
+
+                        LaunchedEffect(lockoutUntilMs) {
+                            while (lockoutUntilMs > com.nephclick.eyefield.utils.getCurrentTimeMillis()) {
+                                nowMs = com.nephclick.eyefield.utils.getCurrentTimeMillis()
+                                kotlinx.coroutines.delay(1000)
+                            }
+                            nowMs = com.nephclick.eyefield.utils.getCurrentTimeMillis()
+                            if (lockoutUntilMs > 0L && nowMs >= lockoutUntilMs) {
+                                failedAttempts = 0
+                                lockoutUntilMs = 0L
+                                com.nephclick.eyefield.utils.PersistentCache.saveString("login_failed_attempts", "0")
+                                com.nephclick.eyefield.utils.PersistentCache.saveString("login_lockout_until_ms", "0")
+                            }
+                        }
+
+                        val isLockedOut = isLogin && lockoutUntilMs > nowMs
+                        val lockoutRemainingSec = ((lockoutUntilMs - nowMs) / 1000L).coerceAtLeast(0L)
+
+                        if (showWrongCredDialog) {
+                            AlertDialog(
+                                onDismissRequest = { showWrongCredDialog = false },
+                                containerColor = MaterialTheme.colorScheme.surface,
+                                shape = RoundedCornerShape(22.dp),
+                                icon = {
+                                    Surface(
+                                        shape = androidx.compose.foundation.shape.CircleShape,
+                                        color = MaterialTheme.colorScheme.error.copy(alpha = 0.14f),
+                                        modifier = Modifier.size(48.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = com.nephclick.eyefield.ui.components.AppIcons.Lock,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.size(22.dp)
+                                            )
+                                        }
+                                    }
+                                },
+                                title = {
+                                    Text(
+                                        text = if (isLockedOut) "Too Many Attempts" else "Wrong Password",
+                                        fontWeight = FontWeight.Bold,
+                                        textAlign = TextAlign.Center
+                                    )
+                                },
+                                text = {
+                                    Text(
+                                        text = wrongCredDialogMsg,
+                                        textAlign = TextAlign.Center,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                },
+                                confirmButton = {
+                                    Button(
+                                        onClick = { showWrongCredDialog = false },
+                                        shape = RoundedCornerShape(16.dp)
+                                    ) {
+                                        Text("Try Again")
+                                    }
+                                },
+                                dismissButton = {
+                                    TextButton(onClick = {
+                                        showWrongCredDialog = false
+                                        navigator.push(ForgotPasswordScreen(initialEmail = email.trim()))
+                                    }) {
+                                        Text("Reset Password", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            )
+                        }
                         
                         Button(
                             onClick = {
+                                if (isLockedOut) {
+                                    haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                                    wrongCredDialogMsg = "You have exceeded 3 failed attempts. Please wait ${lockoutRemainingSec}s or reset your password."
+                                    showWrongCredDialog = true
+                                    return@Button
+                                }
                                 if (email.isEmpty() || password.isEmpty()) {
                                     errorMessage = errorFillAllFields
                                     return@Button
@@ -425,13 +538,18 @@ class LoginScreen : Screen {
                                 errorMessage = null
                                 coroutineScope.launch {
                                     try {
-                                        val reqEmail = email
+                                        val reqEmail = email.trim()
                                         val reqPassword = password
                                         if (isLogin) {
                                             Supabase.client.auth.signInWith(Email) {
                                                 this.email = reqEmail
                                                 this.password = reqPassword
                                             }
+                                            // Reset failed attempts on successful sign-in
+                                            failedAttempts = 0
+                                            lockoutUntilMs = 0L
+                                            com.nephclick.eyefield.utils.PersistentCache.saveString("login_failed_attempts", "0")
+                                            com.nephclick.eyefield.utils.PersistentCache.saveString("login_lockout_until_ms", "0")
                                             
                                             val currentUserId = Supabase.client.auth.currentSessionOrNull()?.user?.id
                                             if (currentUserId != null) {
@@ -460,14 +578,31 @@ class LoginScreen : Screen {
                                         }
                                     } catch (e: Exception) {
                                         isEmailSignupInProgress = false
-                                        errorMessage = e.message ?: errorAuthenticationFailed
+                                        if (isLogin) {
+                                            haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                                            val nextAttempts = failedAttempts + 1
+                                            failedAttempts = nextAttempts
+                                            com.nephclick.eyefield.utils.PersistentCache.saveString("login_failed_attempts", nextAttempts.toString())
+                                            if (nextAttempts >= 3) {
+                                                val until = com.nephclick.eyefield.utils.getCurrentTimeMillis() + 60_000L
+                                                lockoutUntilMs = until
+                                                com.nephclick.eyefield.utils.PersistentCache.saveString("login_lockout_until_ms", until.toString())
+                                                wrongCredDialogMsg = "Wrong password. You reached the 3-attempt limit. Please wait 60 seconds or reset your password."
+                                            } else {
+                                                val left = 3 - nextAttempts
+                                                wrongCredDialogMsg = "Wrong password, try again. ($left attempt${if (left == 1) "" else "s"} left)"
+                                            }
+                                            showWrongCredDialog = true
+                                        } else {
+                                            errorMessage = errorAuthenticationFailed
+                                        }
                                     } finally {
                                         isLoading = false
                                     }
                                 }
                             },
                             modifier = Modifier.fillMaxWidth().height(56.dp),
-                            enabled = !isLoading && (isLogin || acceptedTerms),
+                            enabled = !isLoading && !isLockedOut && (isLogin || (acceptedTerms && confirmedAdult)),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = MaterialTheme.colorScheme.primary,
                                 disabledContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)

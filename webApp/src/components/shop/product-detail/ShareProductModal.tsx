@@ -77,38 +77,10 @@ const ShareProductModal: React.FC<ShareProductModalProps> = ({ isOpen, onClose, 
     fetchUsers(val);
   };
 
-  const shareToChat = async (recipientId: string) => {
-    if (!user) return;
-    setSharingWith(recipientId);
-    
-    try {
-      // 1. Create or get chat
-      const { data: chatId, error: chatError } = await supabase.rpc('create_chat_with_user', {
-        other_user_id: recipientId
-      });
-
-      if (chatError) throw chatError;
-
-      // 2. Send message with product link
-      const productUrl = `${window.location.origin}/marketplace/${product.id}`;
-      const { error: msgError } = await supabase
-        .from('chat_messages')
-        .insert({
-          chat_id: chatId,
-          sender_id: user.id,
-          content: `Check out this product: ${product.title}\n${productUrl}`,
-          type: 'text'
-        });
-
-      if (msgError) throw msgError;
-
-      toast.success("Shared to chat!");
-    } catch (error) {
-      console.error("Error sharing to chat:", error);
-      toast.error("Failed to share");
-    } finally {
-      setSharingWith(null);
-    }
+  // Chat is end-to-end encrypted and only available in the mobile app, so the web never writes
+  // plaintext messages. Point people to the app instead.
+  const shareToChat = async (_recipientId: string) => {
+    toast.info("Chat is end-to-end encrypted and only available in the EyeField app. Use Share to send the link.");
   };
 
   const shareExternal = async () => {

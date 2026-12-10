@@ -2,12 +2,12 @@ name: Build iOS IPA
 
 on:
   push:
-    branches: [ main, master ] # Triggers the build whenever you push to main/master
-  workflow_dispatch: # Allows you to trigger the build manually from GitHub
+    branches: [ main, master ]
+  workflow_dispatch:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-15
 
     steps:
       - name: Checkout Code
@@ -22,35 +22,38 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      # Makes the gradlew file executable on the Linux/Mac runner
       - name: Grant Execute Permission to Gradle
         run: chmod +x gradlew
 
-      # Builds the KMP Kotlin shared multiplatform framework code
-      - name: Build KMP Shared Framework
-        run: ./gradlew :sharedUI:linkReleaseFrameworkIosArm64
+      - name: Resolve SwiftPM Dependencies (AgoraRtcEngine_iOS)
+        run: |
+          xcodebuild -resolvePackageDependencies \
+                     -project iosApp/iosApp.xcodeproj \
+                     -scheme iosApp
 
-      # Compiles the actual iOS App wrapper
-      - name: Build Xcode Project
+      - name: Build Unsigned iOS App
         run: |
           xcodebuild -project iosApp/iosApp.xcodeproj \
                      -scheme iosApp \
                      -configuration Release \
                      -sdk iphoneos \
+                     -destination "generic/platform=iOS" \
                      CODE_SIGNING_ALLOWED=NO \
-                     OBJROOT=$PWD/build/obj \
-                     SYMROOT=$PWD/build/sym
+                     CODE_SIGNING_REQUIRED=NO \
+                     CODE_SIGN_IDENTITY="" \
+                     OBJROOT="$PWD/build/obj" \
+                     SYMROOT="$PWD/build/sym"
 
-      # Packages the .app into a standard .ipa file
-      - name: Package IPA
+      - name: Package Unsigned IPA for Sideloading
         run: |
-          mkdir Payload
-          cp -r build/sym/Release-iphoneos/EyeField.app Payload/
-          zip -r EyeField.ipa Payload
+          rm -rf Payload EyeField.ipa
+          mkdir -p Payload
+          cp -R build/sym/Release-iphoneos/EyeField.app Payload/
+          zip -qr EyeField.ipa Payload
+          ls -lh EyeField.ipa
 
-      # Saves the final .ipa file so you can download it to Windows
       - name: Upload IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: KMP-iOS-App
+          name: EyeField-iOS-IPA
           path: EyeField.ipa

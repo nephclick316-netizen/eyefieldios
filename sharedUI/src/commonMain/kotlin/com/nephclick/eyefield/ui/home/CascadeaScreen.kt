@@ -99,7 +99,7 @@ class CascadeaScreen : Screen {
         var selectedCurrency by remember {
             val saved = com.nephclick.eyefield.utils.PersistentCache.getString("selected_currency")
             val initialCountry = com.nephclick.eyefield.utils.GlobalState.currentUser.value?.country
-                ?: Supabase.client.auth.currentSessionOrNull()?.user?.id?.let { Supabase.getCachedProfile(it)?.country }
+                ?: Supabase.currentUserId()?.let { Supabase.getCachedProfile(it)?.country }
             val resolved = saved ?: countryToCurrency(initialCountry)
             com.nephclick.eyefield.utils.GlobalState.selectedCurrency.value = resolved
             mutableStateOf(resolved)
@@ -108,7 +108,7 @@ class CascadeaScreen : Screen {
 
         LaunchedEffect(Unit) {
             try {
-                val uid = Supabase.client.auth.currentSessionOrNull()?.user?.id
+                val uid = Supabase.currentUserId()
                 if (uid != null && !userManuallySelectedCurrency && com.nephclick.eyefield.utils.PersistentCache.getString("selected_currency").isNullOrBlank()) {
                     val profile = Supabase.getCachedProfile(uid) ?: Supabase.fetchProfile(uid)
                     if (!profile?.country.isNullOrBlank()) {
@@ -166,11 +166,6 @@ class CascadeaScreen : Screen {
         var showFilterCategoryDropdown by remember { mutableStateOf(false) }
         val filterCategories = listOf("House and equipment", "Electronique & Tech", "Fashion & Women Accessories", "Vehicle", "Art & Craft", "Real Estate", "Hardware", "Accomondation", "Others")
 
-        var googleApiKey by remember { mutableStateOf<String?>(null) }
-        LaunchedEffect(Unit) {
-            val keys = com.nephclick.eyefield.Supabase.fetchApiKeys()
-            googleApiKey = keys.googleApiKey
-        }
         
         var selectedFilterPrice by remember { mutableStateOf("") }
         var showFilterPriceDropdown by remember { mutableStateOf(false) }
@@ -194,8 +189,14 @@ class CascadeaScreen : Screen {
                             @OptIn(kotlin.io.encoding.ExperimentalEncodingApi::class)
                             kotlin.io.encoding.Base64.Default.encode(compressed)
                         }
-                        val results = com.nephclick.eyefield.utils.GoogleImageSearchService.analyzeImage(base64Image)
-                        searchQuery = if (results.isNotEmpty()) results.first() else noMatchFoundMsg
+                        // Photo search through Endocard (server-side OpenRouter key; works for every user)
+                        val vision = com.nephclick.eyefield.utils.EndocardAgent.complete(
+                            systemPrompt = "You help people search a marketplace from a photo. Reply with ONLY a 1-4 word search phrase naming the main product in the photo (for example: red sneakers). No sentences.",
+                            userMessage = com.nephclick.eyefield.utils.EndocardAgent.imageMessage("What product is this?", base64Image),
+                            task = "vision"
+                        )
+                        val phrase = vision.text.lines().firstOrNull().orEmpty().trim().trim('.', '"', '\'')
+                        searchQuery = if (vision.error == null && phrase.isNotBlank() && phrase.length <= 60) phrase else noMatchFoundMsg
                     } catch (e: Throwable) {
                         searchQuery = visualMatchFailedMsg
                     }
@@ -222,7 +223,24 @@ class CascadeaScreen : Screen {
         var productRatingStats by remember { mutableStateOf<Map<String, Pair<Double, Int>>>(emptyMap()) }
         var cascadeaPromoCards by remember { mutableStateOf<List<com.nephclick.eyefield.models.PromoCard>>(emptyList()) }
         LaunchedEffect(Unit) {
-            cascadeaPromoCards = try { Supabase.fetchPromoCards() } catch (_: Exception) { emptyList() }
+            try {
+                val raw = Supabase.fetchPromoCards()
+                val nowMs = com.nephclick.eyefield.utils.getCurrentTimeMillis()
+                val active = mutableListOf<com.nephclick.eyefield.models.PromoCard>()
+                raw.forEach { card ->
+                    val expMs = com.nephclick.eyefield.utils.parseIsoToEpochMillis(card.expiresAt)
+                    if (expMs > 0L && nowMs > expMs) {
+                        if (card.id.isNotBlank()) {
+                            launch { Supabase.deletePromoCard(card.id) }
+                        }
+                    } else {
+                        active.add(card)
+                    }
+                }
+                cascadeaPromoCards = active
+            } catch (_: Exception) {
+                cascadeaPromoCards = emptyList()
+            }
         }
         var liveUgxRates by remember { mutableStateOf<Map<String, Double>>(emptyMap()) }
 
@@ -518,20 +536,33 @@ class CascadeaScreen : Screen {
 
                 Spacer(modifier = Modifier.height(16.dp))
 
-                // Admin-curated Cascadea Promotional Banners
+                // Full-width Admin-curated Cascadea Promotional Banner Carousel (auto-slides every 3s in a continuous loop)
                 if (cascadeaPromoCards.isNotEmpty()) {
-                    LazyRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        items(cascadeaPromoCards) { promo ->
+                    val pagerState = androidx.compose.foundation.pager.rememberPagerState(pageCount = { cascadeaPromoCards.size })
+                    LaunchedEffect(cascadeaPromoCards.size) {
+                        if (cascadeaPromoCards.size > 1) {
+                            while (true) {
+                                delay(3000)
+                                val next = (pagerState.currentPage + 1) % cascadeaPromoCards.size
+                                pagerState.animateScrollToPage(next)
+                            }
+                        }
+                    }
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        androidx.compose.foundation.pager.HorizontalPager(
+                            state = pagerState,
+                            modifier = Modifier.fillMaxWidth().height(175.dp)
+                        ) { page ->
+                            val promo = cascadeaPromoCards[page]
+                            val linkedIds = buildList {
+                                addAll(promo.productIds)
+                                promo.productId?.trim()?.takeIf { it.isNotBlank() && it !in this }?.let { add(it) }
+                            }
                             Card(
                                 modifier = Modifier
-                                    .width(300.dp)
-                                    .height(150.dp)
+                                    .fillMaxSize()
                                     .clickable {
                                         val ext = promo.externalUrl?.trim()
-                                        val pId = promo.productId?.trim()
                                         when {
                                             ext != null && ext.startsWith("profile:") -> {
                                                 val sellerId = ext.removePrefix("profile:").trim()
@@ -539,8 +570,15 @@ class CascadeaScreen : Screen {
                                                     navigator.push(com.nephclick.eyefield.ui.profile.ProfileScreen(sellerId))
                                                 }
                                             }
-                                            !pId.isNullOrBlank() -> {
-                                                navigator.push(ProductDetailsScreen(pId))
+                                            linkedIds.isNotEmpty() -> {
+                                                navigator.push(
+                                                    PromotionCollectionScreen(
+                                                        title = promo.title ?: "Cascadea Spotlight",
+                                                        bannerImageUrl = promo.imageUrl,
+                                                        productIds = linkedIds,
+                                                        expiresAt = promo.expiresAt
+                                                    )
+                                                )
                                             }
                                             ext != null && ext.startsWith("product:") -> {
                                                 val prodId = ext.removePrefix("product:").trim()
@@ -550,33 +588,77 @@ class CascadeaScreen : Screen {
                                             }
                                         }
                                     },
-                                shape = RoundedCornerShape(18.dp),
+                                shape = RoundedCornerShape(20.dp),
                                 elevation = CardDefaults.cardElevation(defaultElevation = 4.dp)
                             ) {
                                 Box(modifier = Modifier.fillMaxSize()) {
                                     AsyncImage(
                                         model = promo.imageUrl,
-                                        contentDescription = "Promotional Banner",
+                                        contentDescription = promo.title ?: "Promotional Banner",
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier.fillMaxSize()
                                     )
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .background(
+                                                Brush.verticalGradient(
+                                                    listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f))
+                                                )
+                                            )
+                                    )
                                     Surface(
-                                        color = Color.Black.copy(alpha = 0.55f),
-                                        shape = RoundedCornerShape(8.dp),
-                                        modifier = Modifier.align(Alignment.TopStart).padding(10.dp)
+                                        color = Color(0xFFFF9800),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.align(Alignment.TopStart).padding(12.dp)
                                     ) {
                                         Text(
-                                            text = "Featured",
+                                            text = if (linkedIds.size > 1) "${linkedIds.size} DEALS" else "SPOTLIGHT",
                                             color = Color.White,
-                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Black),
                                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                    Column(
+                                        modifier = Modifier.align(Alignment.BottomStart).padding(14.dp)
+                                    ) {
+                                        Text(
+                                            text = promo.title?.ifBlank { "Cascadea Spotlight" } ?: "Cascadea Spotlight",
+                                            color = Color.White,
+                                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Black),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "Tap to view promotions",
+                                            color = Color.White.copy(alpha = 0.85f),
+                                            style = MaterialTheme.typography.labelSmall
                                         )
                                     }
                                 }
                             }
                         }
+                        if (cascadeaPromoCards.size > 1) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                repeat(cascadeaPromoCards.size) { idx ->
+                                    val active = pagerState.currentPage == idx
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(horizontal = 3.dp)
+                                            .height(6.dp)
+                                            .width(if (active) 18.dp else 6.dp)
+                                            .clip(CircleShape)
+                                            .background(if (active) Color(0xFFFF9800) else MaterialTheme.colorScheme.outlineVariant)
+                                    )
+                                }
+                            }
+                        }
                     }
-                    Spacer(modifier = Modifier.height(20.dp))
+                    Spacer(modifier = Modifier.height(18.dp))
                 } else {
                     Spacer(modifier = Modifier.height(8.dp))
                 }

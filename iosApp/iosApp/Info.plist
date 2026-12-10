@@ -15,5 +15,27 @@
 			</array>
 		</dict>
 	</array>
+	<!-- Show the EyeField folder (photos, videos, voice notes, documents) in the Files app, like WhatsApp's saved media -->
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>EyeField uses your camera to take photos, record videos, and make video calls.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>EyeField uses your microphone for voice notes, voice input, and voice/video calls.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>EyeField accesses your photo library so you can share photos and videos in chats, pulses, and echoes.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>EyeField saves photos and try-on images to your photo library.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>EyeField uses your location when you choose to share your location in chat.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>EyeField uses speech recognition for voice input with Endocard.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+		<string>voip</string>
+	</array>
 </dict>
 </plist>

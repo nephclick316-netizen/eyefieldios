@@ -191,6 +191,43 @@ class EditProfileScreen(private val initialProfile: Profile, private val initial
                     actions = {
                         TextButton(
                             onClick = {
+                                // Enforce minimum age 18+ when date of birth is entered
+                                val trimmedDob = dob.trim()
+                                if (trimmedDob.isNotEmpty()) {
+                                    val digits = Regex("\\d{4}").find(trimmedDob)?.value?.toIntOrNull()
+                                    val nowYear = try {
+                                        com.nephclick.eyefield.models.getIsoTimestamp().take(4).toInt()
+                                    } catch (_: Throwable) { 2026 }
+                                    val nowMonth = try {
+                                        com.nephclick.eyefield.models.getIsoTimestamp().substring(5, 7).toInt()
+                                    } catch (_: Throwable) { 12 }
+                                    val nowDay = try {
+                                        com.nephclick.eyefield.models.getIsoTimestamp().substring(8, 10).toInt()
+                                    } catch (_: Throwable) { 5 }
+
+                                    val isoMatch = Regex("^(\\d{4})-(\\d{1,2})-(\\d{1,2})$").find(trimmedDob)
+                                    val computedAge = when {
+                                        isoMatch != null -> {
+                                            val y = isoMatch.groupValues[1].toInt()
+                                            val m = isoMatch.groupValues[2].toInt()
+                                            val d = isoMatch.groupValues[3].toInt()
+                                            var a = nowYear - y
+                                            if (nowMonth < m || (nowMonth == m && nowDay < d)) a -= 1
+                                            a
+                                        }
+                                        digits != null -> nowYear - digits
+                                        else -> -1
+                                    }
+                                    if (computedAge < 18) {
+                                        val isFrAge = com.nephclick.eyefield.utils.GlobalState.currentLanguage.value == "fr"
+                                        errorMessage = if (isFrAge) {
+                                            "Vous devez avoir au moins 18 ans (format AAAA-MM-JJ)."
+                                        } else {
+                                            "You must be at least 18 years old (format YYYY-MM-DD)."
+                                        }
+                                        return@TextButton
+                                    }
+                                }
                                 coroutineScope.launch {
                                     isLoading = true
                                     errorMessage = null

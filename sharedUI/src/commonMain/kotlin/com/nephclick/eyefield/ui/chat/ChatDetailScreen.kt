@@ -1,9 +1,12 @@
 package com.nephclick.eyefield.ui.chat
 
 import org.jetbrains.compose.resources.stringResource
+import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -16,6 +19,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -90,11 +94,24 @@ class ChatDetailScreen(
             mutableStateOf(initial)
         }
         var callLogs by remember {
-            val uid = Supabase.client.auth.currentSessionOrNull()?.user?.id ?: ""
+            val uid = Supabase.currentUserId() ?: ""
+            // Apply the same Privacy Mode rules as the network refresh BEFORE the first frame, so
+            // call logs that were already deleted never flash on screen and then disappear.
+            val privacyOn = !forceNormalMode &&
+                com.nephclick.eyefield.utils.PersistentCache.getString("privacy_mode_${roomId}") != "false"
+            val hiddenIds = com.nephclick.eyefield.utils.PersistentCache.getString("privacy_hidden_$roomId")
+                .orEmpty().split(",").filter { it.isNotBlank() }.toSet()
+            val nowMs = com.nephclick.eyefield.utils.getCurrentTimeMillis()
             val initialCalls = if (uid.isNotBlank()) {
                 Supabase.getCachedCallLogs(uid).filter {
                     (it.callerId == uid && it.receiverId == otherUser.id) ||
                         (it.callerId == otherUser.id && it.receiverId == uid)
+                }.filter { log ->
+                    if ("call_${log.id}" in hiddenIds) return@filter false
+                    if (!privacyOn || log.callStatus in listOf("initiated", "ringing") || log.callStatus == "accepted") return@filter true
+                    val endMs = com.nephclick.eyefield.utils.parseIsoToEpochMillis(log.endedAt).takeIf { it > 0L }
+                        ?: com.nephclick.eyefield.utils.parseIsoToEpochMillis(log.createdAt)
+                    !(endMs > 0L && nowMs - endMs >= 5_000L)
                 }.sortedBy { it.createdAt }
             } else emptyList()
             mutableStateOf<List<CallLog>>(initialCalls)
@@ -119,6 +136,7 @@ class ChatDetailScreen(
         var showVideoSourceDialog by remember { mutableStateOf(false) }
         var isUploadingMedia by remember { mutableStateOf(false) }
         var chatUploadProgress by remember { mutableStateOf(0f) }
+        var uploadingMediaType by remember { mutableStateOf("media") }
         var isRecording by remember { mutableStateOf(false) }
         var isRecordingLocked by remember { mutableStateOf(false) }
         var recordingDragOffsetX by remember { mutableStateOf(0f) }
@@ -186,8 +204,7 @@ class ChatDetailScreen(
                 }
             }
         }
-        val session = Supabase.client.auth.currentSessionOrNull()
-        val currentUserId = session?.user?.id ?: ""
+        val currentUserId = Supabase.currentUserId() ?: "" // remembered while offline too
         val isDarkMode = com.nephclick.eyefield.utils.GlobalState.isDarkMode.value ?: androidx.compose.foundation.isSystemInDarkTheme()
 
         // Privacy Mode is ON by default unless explicitly disabled or opened via Seller Chat (forceNormalMode)
@@ -197,15 +214,18 @@ class ChatDetailScreen(
                 else com.nephclick.eyefield.utils.PersistentCache.getString("privacy_mode_${roomId}") != "false"
             )
         }
-        // Boundary timestamp: ONLY messages/calls created AFTER Privacy Mode was activated will auto-delete
+        // Boundary timestamp: ONLY messages/calls created AFTER Privacy Mode was explicitly turned on from OFF will auto-delete.
+        // Default is 0L when Privacy Mode is active by default so incoming messages sent before opening the room still count down cleanly.
         var privacyActivatedAt by remember(roomId) {
-            val savedTs = com.nephclick.eyefield.utils.PersistentCache.getString("privacy_activated_at_$roomId")?.toLongOrNull()
-            val initialTs = if (savedTs != null) savedTs else {
-                val now = com.nephclick.eyefield.utils.getCurrentTimeMillis()
-                com.nephclick.eyefield.utils.PersistentCache.saveString("privacy_activated_at_$roomId", now.toString())
-                now
+            val savedTs = com.nephclick.eyefield.utils.PersistentCache.getString("privacy_activated_at_$roomId")?.toLongOrNull() ?: 0L
+            mutableStateOf(savedTs)
+        }
+        // End-to-end encryption status for this chat (null while checking)
+        var isEndToEndEncrypted by remember(roomId) { mutableStateOf<Boolean?>(null) }
+        LaunchedEffect(roomId, currentUserId) {
+            if (currentUserId.isNotBlank()) {
+                isEndToEndEncrypted = try { Supabase.isRoomE2EEncrypted(roomId, currentUserId) } catch (_: Exception) { null }
             }
-            mutableStateOf(initialTs)
         }
         // Sync this user's privacy state to chat_rooms so we know if BOTH sides have Privacy Mode active
         LaunchedEffect(roomId, isPrivacyMode, currentUserId) {
@@ -219,8 +239,39 @@ class ChatDetailScreen(
                 }
             }
         }
-        val messageReadTimes = remember { mutableStateMapOf<String, Long>() }
-        val senderSentTimes = remember { mutableStateMapOf<String, Long>() }
+        // Privacy countdown start times are saved on the device (and the server stamps seen_at), so
+        // leaving the chat and coming back continues each countdown where it was instead of restarting it.
+        fun loadTimes(key: String): Map<String, Long> =
+            com.nephclick.eyefield.utils.PersistentCache.getString(key).orEmpty()
+                .split(",")
+                .mapNotNull { entry ->
+                    val id = entry.substringBefore(":", "")
+                    val ts = entry.substringAfter(":", "").toLongOrNull()
+                    if (id.isNotBlank() && ts != null) id to ts else null
+                }.toMap()
+        fun saveTimes(key: String, times: Map<String, Long>) {
+            com.nephclick.eyefield.utils.PersistentCache.saveString(
+                key,
+                times.entries.toList().takeLast(300).joinToString(",") { "${it.key}:${it.value}" }
+            )
+        }
+        val messageReadTimes = remember(roomId) {
+            mutableStateMapOf<String, Long>().apply { putAll(loadTimes("privacy_seen_$roomId")) }
+        }
+        val senderSentTimes = remember(roomId) {
+            mutableStateMapOf<String, Long>().apply { putAll(loadTimes("privacy_sent_$roomId")) }
+        }
+        val recordReadTime: (String, Long) -> Unit = { id, ts ->
+            if (id !in messageReadTimes) {
+                messageReadTimes[id] = ts
+                saveTimes("privacy_seen_$roomId", messageReadTimes)
+            }
+        }
+        // When the recipient first saw a private message: server seen_at wins, then this device's record.
+        val privacySeenAt: (ChatMessage) -> Long? = { msg ->
+            com.nephclick.eyefield.utils.parseIsoToEpochMillis(msg.seenAt).takeIf { it > 0L }
+                ?: messageReadTimes[msg.id]
+        }
         val playingVoiceNoteIds = remember { mutableStateMapOf<String, Boolean>() }
         // Persist hidden/expired message IDs across screen exits so disappeared messages NEVER flash back
         val sentAndHiddenIds = remember(roomId) {
@@ -233,7 +284,7 @@ class ChatDetailScreen(
                 sentAndHiddenIds.add(id)
                 com.nephclick.eyefield.utils.PersistentCache.saveString(
                     "privacy_hidden_$roomId",
-                    sentAndHiddenIds.takeLast(200).joinToString(",")
+                    sentAndHiddenIds.takeLast(1000).joinToString(",")
                 )
             }
         }
@@ -243,25 +294,13 @@ class ChatDetailScreen(
 
         val handlePostSendDisappear: (ChatMessage) -> Unit = { sentMsg ->
             if (isPrivacyMode) {
+                // Sender side: disappears after 5 seconds (still delivered to the recipient). The send time is
+                // saved, and the 1-second ticker below hides it, so leaving the chat doesn't cancel the countdown.
                 senderSentTimes[sentMsg.id] = com.nephclick.eyefield.utils.getCurrentTimeMillis()
+                saveTimes("privacy_sent_$roomId", senderSentTimes)
                 // Two-sided privacy: let the server expire this message even if nobody's app is open
                 scope.launch {
                     if (Supabase.isBothUsersPrivacyActive(roomId)) Supabase.markMessagePrivate(sentMsg.id)
-                }
-                scope.launch {
-                    // Sender side: disappear after 5 seconds with live countdown while still delivered to recipient
-                    kotlinx.coroutines.delay(5_000L)
-                    if (isPrivacyMode) {
-                        persistHiddenId(sentMsg.id)
-                        senderSentTimes.remove(sentMsg.id)
-                        messages = messages.filter { it.id != sentMsg.id }
-                        try {
-                            com.nephclick.eyefield.utils.PersistentCache.saveString(
-                                "cached_chat_messages_$roomId",
-                                kotlinx.serialization.json.Json.encodeToString(messages)
-                            )
-                        } catch (_: Exception) {}
-                    }
                 }
             }
         }
@@ -274,6 +313,21 @@ class ChatDetailScreen(
         val incomingCountForSeen = messages.count { it.senderId != currentUserId }
         LaunchedEffect(isPrivacyMode, incomingCountForSeen) {
             if (isPrivacyMode && incomingCountForSeen > 0) Supabase.markPrivateMessagesSeen(roomId)
+        }
+
+        // Immediately stamp first-seen time for incoming private messages so the 60s countdown starts right away
+        LaunchedEffect(messages, isPrivacyMode, privacyActivatedAt) {
+            if (isPrivacyMode) {
+                val now = com.nephclick.eyefield.utils.getCurrentTimeMillis()
+                messages.forEach { msg ->
+                    if (msg.senderId != currentUserId && msg.id !in messageReadTimes) {
+                        val createdMs = com.nephclick.eyefield.utils.parseIsoToEpochMillis(msg.createdAt)
+                        if (createdMs == 0L || createdMs >= privacyActivatedAt) {
+                            recordReadTime(msg.id, privacySeenAt(msg) ?: now)
+                        }
+                    }
+                }
+            }
         }
 
         LaunchedEffect(isPrivacyMode, privacyActivatedAt) {
@@ -290,12 +344,33 @@ class ChatDetailScreen(
                     }
                     val toDelete = mutableListOf<ChatMessage>()
                     for (msg in incoming) {
-                        val firstSeen = messageReadTimes.getOrPut(msg.id) { currentClockTime }
+                        val firstSeen = privacySeenAt(msg) ?: currentClockTime.also { recordReadTime(msg.id, it) }
                         val elapsed = (currentClockTime - firstSeen) / 1000
                         val isVoiceCurrentlyPlaying = playingVoiceNoteIds[msg.id] == true
-                        if (elapsed >= 60 && !isVoiceCurrentlyPlaying) {
+                        val serverExpired = com.nephclick.eyefield.utils.parseIsoToEpochMillis(msg.expiresAt)
+                            .let { it > 0L && it <= currentClockTime }
+                        if ((elapsed >= 60 || serverExpired) && !isVoiceCurrentlyPlaying) {
                             toDelete.add(msg)
                         }
+                    }
+                    // Sender side: own private messages disappear 5s after sending (countdown survives leaving the chat)
+                    val ownExpired = messages.filter { msg ->
+                        if (msg.senderId != currentUserId) return@filter false
+                        val sentAt = senderSentTimes[msg.id] ?: return@filter false
+                        currentClockTime - sentAt >= 5_000L
+                    }
+                    if (ownExpired.isNotEmpty()) {
+                        val ownIds = ownExpired.map { it.id }.toSet()
+                        ownIds.forEach { persistHiddenId(it) }
+                        ownIds.forEach { senderSentTimes.remove(it) }
+                        saveTimes("privacy_sent_$roomId", senderSentTimes)
+                        messages = messages.filter { it.id !in ownIds }
+                        try {
+                            com.nephclick.eyefield.utils.PersistentCache.saveString(
+                                "cached_chat_messages_$roomId",
+                                kotlinx.serialization.json.Json.encodeToString(messages)
+                            )
+                        } catch (_: Exception) {}
                     }
                     if (toDelete.isNotEmpty()) {
                         val ids = toDelete.map { it.id }.toSet()
@@ -315,35 +390,37 @@ class ChatDetailScreen(
                                 kotlinx.serialization.json.Json.encodeToString(messages)
                             )
                         } catch (_: Exception) {}
-                        // One-sided vs Two-sided Privacy Mode:
-                        // Delete from Supabase DB ONLY if BOTH users have Privacy Mode enabled on this room!
+                        // The recipient has Privacy Mode on: the expired message is deleted from the server
+                        // (row + media file), so it can never come back on any device or after a reinstall.
                         scope.launch {
-                            val bothPrivate = Supabase.isBothUsersPrivacyActive(roomId)
-                            if (bothPrivate) {
-                                toDelete.forEach { msg ->
-                                    try {
-                                        com.nephclick.eyefield.Supabase.deleteChatMessage(msg.id)
-                                    } catch (_: Exception) {}
-                                }
+                            toDelete.forEach { msg ->
+                                try {
+                                    Supabase.deletePrivateMessageEverywhere(msg)
+                                } catch (_: Exception) {}
                             }
                         }
                     }
-                    // 2. Call logs created AFTER privacyActivatedAt: auto-delete completed calls after 60s
+                    // 2. Call logs under Privacy Mode: 5-second countdown after call ends, then auto-delete locally & in Supabase
                     val expiredCalls = callLogs.filter { log ->
-                        if (log.callStatus == "ringing" || log.callStatus == "accepted") false
+                        if (log.callStatus in listOf("initiated", "ringing") || log.callStatus == "accepted") false
                         else {
-                            val createdMs = com.nephclick.eyefield.utils.parseIsoToEpochMillis(log.createdAt)
-                            createdMs >= privacyActivatedAt && (currentClockTime - createdMs) > 60_000L
+                            val endMs = com.nephclick.eyefield.utils.parseIsoToEpochMillis(log.endedAt)
+                                .takeIf { it > 0L }
+                                ?: com.nephclick.eyefield.utils.parseIsoToEpochMillis(log.createdAt)
+                            val elapsed = (currentClockTime - endMs).coerceAtLeast(0L)
+                            endMs > 0L && elapsed >= 5_000L
                         }
                     }
                     if (expiredCalls.isNotEmpty()) {
                         val expiredIds = expiredCalls.map { it.id }.toSet()
                         expiredIds.forEach { persistHiddenId("call_$it") }
                         callLogs = callLogs.filter { it.id !in expiredIds }
+                        // Always delete Privacy Mode call logs from the Supabase database as well as locally
                         scope.launch {
-                            val bothPrivate = Supabase.isBothUsersPrivacyActive(roomId)
-                            if (bothPrivate) {
-                                expiredIds.forEach { cid -> Supabase.deleteCallLog(cid) }
+                            expiredIds.forEach { cid ->
+                                try {
+                                    Supabase.deleteCallLog(cid)
+                                } catch (_: Exception) {}
                             }
                         }
                     }
@@ -352,18 +429,27 @@ class ChatDetailScreen(
         }
 
         val pendingIds = remember { mutableStateListOf<String>() }
+        // Messages written offline that wait in the outbox: kept on screen with a clock icon
+        val outboxCount by com.nephclick.eyefield.Supabase.outboxCount.collectAsState()
+        val outboxQueuedIds = remember(outboxCount, messages) {
+            com.nephclick.eyefield.Supabase.pendingOutboxMessages(roomId).map { it.id }.toSet()
+        }
 
         LaunchedEffect(roomId) {
             // Immediately filter any previously hidden/deleted messages from local cache before render
             messages = messages.filter { it.id !in sentAndHiddenIds }
             // Signal-style protocol: Instant local cache + server history sync + live updates
             try {
-                val fetched = Supabase.fetchChatMessages(roomId)
-                    .filter { it.id !in sentAndHiddenIds }
-                if (fetched.isNotEmpty() || messages.isNotEmpty()) {
+                // null = offline / failed: keep showing the messages saved on this phone
+                val fetched = Supabase.fetchChatMessagesOrNull(roomId)
+                    ?.filter { it.id !in sentAndHiddenIds }
+                if (fetched != null && (fetched.isNotEmpty() || messages.isNotEmpty())) {
                     val serverIds = fetched.map { it.id }.toSet()
-                    val pending = messages.filter { it.id in pendingIds && it.id !in serverIds && it.id !in sentAndHiddenIds }
-                    val merged = (fetched + pending).sortedBy { it.createdAt }
+                    val queued = com.nephclick.eyefield.Supabase.pendingOutboxMessages(roomId)
+                    val queuedIds = queued.map { it.id }.toSet()
+                    val pending = messages.filter { (it.id in pendingIds || it.id in queuedIds) && it.id !in serverIds && it.id !in sentAndHiddenIds }
+                    val queuedMissing = queued.filter { q -> q.id !in serverIds && pending.none { it.id == q.id } }
+                    val merged = (fetched + pending + queuedMissing).sortedBy { it.createdAt }
                     messages = merged
                     try {
                         com.nephclick.eyefield.utils.PersistentCache.saveString(
@@ -374,7 +460,23 @@ class ChatDetailScreen(
                 }
                 if (currentUserId.isNotEmpty()) {
                     Supabase.markRoomMessagesReceived(roomId, currentUserId)
-                    val fetchedCalls = Supabase.fetchCallLogsBetween(currentUserId, otherUser.id)
+                    val nowMs = com.nephclick.eyefield.utils.getCurrentTimeMillis()
+                    val fetchedCalls = Supabase.fetchCallLogsBetween(currentUserId, otherUser.id).filter { log ->
+                        if ("call_${log.id}" in sentAndHiddenIds) return@filter false
+                        if (!isPrivacyMode) true
+                        else if (log.callStatus in listOf("initiated", "ringing") || log.callStatus == "accepted") true
+                        else {
+                            val endMs = com.nephclick.eyefield.utils.parseIsoToEpochMillis(log.endedAt)
+                                .takeIf { it > 0L }
+                                ?: com.nephclick.eyefield.utils.parseIsoToEpochMillis(log.createdAt)
+                            val elapsed = (nowMs - endMs).coerceAtLeast(0L)
+                            if (endMs > 0L && elapsed >= 5_000L) {
+                                persistHiddenId("call_${log.id}")
+                                scope.launch { try { Supabase.deleteCallLog(log.id) } catch (_: Exception) {} }
+                                false
+                            } else true
+                        }
+                    }
                     callLogs = fetchedCalls
                 }
             } catch (e: Exception) {
@@ -384,16 +486,38 @@ class ChatDetailScreen(
                 listState.scrollToItem(messages.lastIndex)
             }
 
+            fun isMessageAlreadyExpired(msg: ChatMessage, nowMs: Long): Boolean {
+                if (msg.id in sentAndHiddenIds) return true
+                if (!isPrivacyMode) return false
+                if (msg.senderId == currentUserId) {
+                    val sentAt = senderSentTimes[msg.id]
+                    if (sentAt != null && (nowMs - sentAt) >= 5_000L) return true
+                } else {
+                    val firstSeen = messageReadTimes[msg.id]
+                    val isPlaying = playingVoiceNoteIds[msg.id] == true
+                    if (firstSeen != null && !isPlaying && (nowMs - firstSeen) >= 60_000L) return true
+                }
+                return false
+            }
+
             // Sync polling loop without mutating Compose state destructively
             while (true) {
                 kotlinx.coroutines.delay(3000)
                 try {
-                    val fetched = Supabase.fetchChatMessages(roomId)
-                        .filter { it.id !in sentAndHiddenIds }
-                    if (fetched.isNotEmpty() || messages.isNotEmpty()) {
+                    // null = offline / failed: keep what is on screen and try again on the next tick
+                    val fetchedRaw = Supabase.fetchChatMessagesOrNull(roomId)
+                    val nowPoll = com.nephclick.eyefield.utils.getCurrentTimeMillis()
+                    // Re-check sentAndHiddenIds and local expiry AFTER network returns to prevent race-condition flickering
+                    val fetched = fetchedRaw?.filter { !isMessageAlreadyExpired(it, nowPoll) }
+                    if (fetched != null && (fetched.isNotEmpty() || messages.isNotEmpty())) {
                         val serverIds = fetched.map { it.id }.toSet()
-                        val pending = messages.filter { it.id in pendingIds && it.id !in serverIds && it.id !in sentAndHiddenIds }
-                        val merged = (fetched + pending).sortedBy { it.createdAt }
+                        val queued = com.nephclick.eyefield.Supabase.pendingOutboxMessages(roomId)
+                        val queuedIds = queued.map { it.id }.toSet()
+                        val pending = messages.filter { (it.id in pendingIds || it.id in queuedIds) && it.id !in serverIds && !isMessageAlreadyExpired(it, nowPoll) }
+                        val queuedMissing = queued.filter { q -> q.id !in serverIds && pending.none { it.id == q.id } }
+                        val merged = (fetched + pending + queuedMissing)
+                            .filter { !isMessageAlreadyExpired(it, nowPoll) }
+                            .sortedBy { it.createdAt }
                         if (merged != messages) {
                             messages = merged
                             try {
@@ -412,11 +536,18 @@ class ChatDetailScreen(
                         val fetchedCalls = Supabase.fetchCallLogsBetween(currentUserId, otherUser.id).filter { log ->
                             if ("call_${log.id}" in sentAndHiddenIds) return@filter false
                             if (!isPrivacyMode) true
-                            else if (log.callStatus == "ringing" || log.callStatus == "accepted") true
+                            else if (log.callStatus in listOf("initiated", "ringing") || log.callStatus == "accepted") true
                             else {
-                                val createdMs = com.nephclick.eyefield.utils.parseIsoToEpochMillis(log.createdAt)
-                                // Keep all normal-mode calls created before privacyActivatedAt; only expire post-privacy calls after 60s
-                                createdMs < privacyActivatedAt || (com.nephclick.eyefield.utils.getCurrentTimeMillis() - createdMs) <= 60_000L
+                                val endMs = com.nephclick.eyefield.utils.parseIsoToEpochMillis(log.endedAt)
+                                    .takeIf { it > 0L }
+                                    ?: com.nephclick.eyefield.utils.parseIsoToEpochMillis(log.createdAt)
+                                // Keep completed call logs visible only during the 5-second self-delete countdown
+                                val elapsed = (com.nephclick.eyefield.utils.getCurrentTimeMillis() - endMs).coerceAtLeast(0L)
+                                if (endMs > 0L && elapsed >= 5_000L) {
+                                    persistHiddenId("call_${log.id}")
+                                    scope.launch { try { Supabase.deleteCallLog(log.id) } catch (_: Exception) {} }
+                                    false
+                                } else true
                             }
                         }
                         if (fetchedCalls != callLogs) {
@@ -436,42 +567,119 @@ class ChatDetailScreen(
             }
         }
 
-        val handleImagePicked: (ByteArray?) -> Unit = { bytes ->
-            if (bytes != null) {
-                scope.launch {
-                    try {
-                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { isUploadingMedia = true }
-                        val url = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                            val compressed = com.nephclick.eyefield.utils.compressImage(bytes)
-                            com.nephclick.eyefield.utils.R2Uploader.uploadMedia(compressed, "chat", "image/jpeg", "jpg") { sent, total ->
+        val strWillSendOnline = stringResource(Res.string.chat_will_send_online)
+        val strAttachFailed = stringResource(Res.string.chat_attachment_failed)
+
+        /**
+         * Sends a photo / video / document / audio file / voice note. A copy is kept on the phone
+         * (EyeField folder for normal chats, private storage in Privacy Mode). Uploaded right away when
+         * online; offline, or if the upload fails because of the network, the message waits in the
+         * outbox (clock icon) and is uploaded and sent when the internet is back.
+         */
+        suspend fun sendChatMedia(
+            bytes: ByteArray,
+            mime: String,
+            ext: String,
+            kind: com.nephclick.eyefield.utils.ChatMediaKind,
+            text: String,
+            uploadType: String
+        ) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { uploadingMediaType = uploadType; chatUploadProgress = 0f; isUploadingMedia = true }
+            try {
+                val msgId = generateUUID()
+                val localPath = com.nephclick.eyefield.utils.LocalMediaManager.saveOutgoing(bytes, kind, ext, msgId, isPrivacyMode)
+                var url: String? = null
+                // Always try: with no connection it fails at once and the message goes to the outbox
+                run {
+                    url = try {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                            com.nephclick.eyefield.utils.R2Uploader.uploadMedia(bytes, "chat", mime, ext) { sent, total ->
                                 val pct = if (total > 0) sent.toFloat() / total.toFloat() else 0f
                                 kotlinx.coroutines.runBlocking { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { chatUploadProgress = pct } }
                             }
                         }
-                        val newImageMsg = ChatMessage(
-                            id = generateUUID(),
-                            roomId = roomId,
-                            senderId = currentUserId,
-                            text = "Image Attachment",
-                            mediaUrl = url,
-                            createdAt = getIsoTimestamp()
-                        )
-                        pendingIds.add(newImageMsg.id)
-                        val updated = messages + newImageMsg
-                        messages = updated
-                        try {
-                            com.nephclick.eyefield.utils.PersistentCache.saveString(
-                                "cached_chat_messages_$roomId",
-                                kotlinx.serialization.json.Json.encodeToString(updated)
-                            )
-                        } catch (_: Exception) {}
-                        com.nephclick.eyefield.Supabase.sendMessage(newImageMsg, isPrivate = isPrivacyMode)
-                        pendingIds.remove(newImageMsg.id)
-                        handlePostSendDisappear(newImageMsg)
                     } catch (e: Exception) {
-                        println("Upload failed: ${e.message}")
-                    } finally {
-                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { isUploadingMedia = false }
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        println("Upload failed, will send later: ${e.message}")
+                        null
+                    }
+                }
+                if (url == null && localPath == null) {
+                    com.nephclick.eyefield.ui.components.AppSnackbar.show(strAttachFailed)
+                    return
+                }
+                if (url != null && localPath != null) {
+                    // Privacy Mode keeps nothing on the phone once it is on the server
+                    if (isPrivacyMode) com.nephclick.eyefield.utils.LocalMediaManager.deleteFile(localPath)
+                    else com.nephclick.eyefield.utils.LocalMediaManager.registerLocalCopy(url, localPath)
+                }
+                val msg = ChatMessage(
+                    id = msgId,
+                    roomId = roomId,
+                    senderId = currentUserId,
+                    text = text,
+                    mediaUrl = url ?: localPath,
+                    createdAt = getIsoTimestamp()
+                )
+                pendingIds.add(msg.id)
+                val updated = messages + msg
+                messages = updated
+                try {
+                    com.nephclick.eyefield.utils.PersistentCache.saveString(
+                        "cached_chat_messages_$roomId",
+                        kotlinx.serialization.json.Json.encodeToString(updated)
+                    )
+                } catch (_: Exception) {}
+                if (url != null) {
+                    com.nephclick.eyefield.Supabase.sendMessage(msg, isPrivate = isPrivacyMode)
+                    pendingIds.remove(msg.id)
+                    handlePostSendDisappear(msg)
+                } else {
+                    com.nephclick.eyefield.Supabase.queueMediaMessage(msg, localPath!!, mime, ext, isPrivacyMode)
+                    pendingIds.remove(msg.id) // the outbox keeps it marked as sending (clock icon)
+                    com.nephclick.eyefield.ui.components.AppSnackbar.show(strWillSendOnline)
+                }
+            } finally {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { isUploadingMedia = false }
+            }
+        }
+
+        val strResendRequested = stringResource(Res.string.media_resend_requested)
+        /** Sends a short text message (used to ask the other person to send a file again). */
+        val sendQuickText: (String) -> Unit = { text ->
+            val msg = ChatMessage(
+                id = generateUUID(),
+                roomId = roomId,
+                senderId = currentUserId,
+                text = text,
+                createdAt = getIsoTimestamp()
+            )
+            pendingIds.add(msg.id)
+            val updated = messages + msg
+            messages = updated
+            try {
+                com.nephclick.eyefield.utils.PersistentCache.saveString(
+                    "cached_chat_messages_$roomId",
+                    kotlinx.serialization.json.Json.encodeToString(updated)
+                )
+            } catch (_: Exception) {}
+            scope.launch {
+                com.nephclick.eyefield.Supabase.sendMessage(msg, isPrivate = isPrivacyMode)
+                pendingIds.remove(msg.id)
+                handlePostSendDisappear(msg)
+                com.nephclick.eyefield.ui.components.AppSnackbar.show(strResendRequested)
+            }
+        }
+
+        val handleImagePicked: (ByteArray?) -> Unit = { bytes ->
+            if (bytes != null) {
+                scope.launch {
+                    try {
+                        val compressed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { com.nephclick.eyefield.utils.compressImage(bytes) }
+                        sendChatMedia(compressed, "image/jpeg", "jpg", com.nephclick.eyefield.utils.ChatMediaKind.IMAGE, "Image Attachment", "image")
+                    } catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        println("Attachment send failed: ${e.message}")
                     }
                 }
             }
@@ -483,34 +691,11 @@ class ChatDetailScreen(
             if (bytes != null && ext != null) {
                 scope.launch {
                     try {
-                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { isUploadingMedia = true }
-                        val url = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                            com.nephclick.eyefield.utils.R2Uploader.uploadMedia(bytes, "chat", "video/mp4", ext) { sent, total ->
-                                val pct = if (total > 0) sent.toFloat() / total.toFloat() else 0f
-                                kotlinx.coroutines.runBlocking { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { chatUploadProgress = pct } }
-                            }
-                        }
-                        val newVideoMsg = ChatMessage(
-                            id = generateUUID(),
-                            roomId = roomId,
-                            senderId = currentUserId,
-                            text = "Video Attachment",
-                            mediaUrl = url,
-                            createdAt = getIsoTimestamp()
-                        )
-                        pendingIds.add(newVideoMsg.id)
-                        val updated = messages + newVideoMsg
-                        messages = updated
-                        try {
-                            com.nephclick.eyefield.utils.PersistentCache.saveString(
-                                "cached_chat_messages_$roomId",
-                                kotlinx.serialization.json.Json.encodeToString(updated)
-                            )
-                        } catch (_: Exception) {}
-                        com.nephclick.eyefield.Supabase.sendMessage(newVideoMsg, isPrivate = isPrivacyMode)
-                        pendingIds.remove(newVideoMsg.id)
-                        handlePostSendDisappear(newVideoMsg)
-                    } catch(e: Exception) { println("Upload failed: ${e.message}") } finally { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { isUploadingMedia = false } }
+                        sendChatMedia(bytes, "video/mp4", ext, com.nephclick.eyefield.utils.ChatMediaKind.VIDEO, "Video Attachment", "video")
+                    } catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        println("Attachment send failed: ${e.message}")
+                    }
                 }
             }
         }
@@ -521,34 +706,11 @@ class ChatDetailScreen(
             if (bytes != null && type != null && ext != null) {
                 scope.launch {
                     try {
-                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { isUploadingMedia = true }
-                        val url = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                            com.nephclick.eyefield.utils.R2Uploader.uploadMedia(bytes, "chat", type, ext) { sent, total ->
-                                val pct = if (total > 0) sent.toFloat() / total.toFloat() else 0f
-                                kotlinx.coroutines.runBlocking { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { chatUploadProgress = pct } }
-                            }
-                        }
-                        val newDocMsg = ChatMessage(
-                            id = generateUUID(),
-                            roomId = roomId,
-                            senderId = currentUserId,
-                            text = "Document Attachment",
-                            mediaUrl = url,
-                            createdAt = getIsoTimestamp()
-                        )
-                        pendingIds.add(newDocMsg.id)
-                        val updated = messages + newDocMsg
-                        messages = updated
-                        try {
-                            com.nephclick.eyefield.utils.PersistentCache.saveString(
-                                "cached_chat_messages_$roomId",
-                                kotlinx.serialization.json.Json.encodeToString(updated)
-                            )
-                        } catch (_: Exception) {}
-                        com.nephclick.eyefield.Supabase.sendMessage(newDocMsg, isPrivate = isPrivacyMode)
-                        pendingIds.remove(newDocMsg.id)
-                        handlePostSendDisappear(newDocMsg)
-                    } catch(e: Exception) { println("Upload failed: ${e.message}") } finally { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { isUploadingMedia = false } }
+                        sendChatMedia(bytes, type, ext, com.nephclick.eyefield.utils.ChatMediaKind.DOCUMENT, "Document Attachment", "document")
+                    } catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        println("Attachment send failed: ${e.message}")
+                    }
                 }
             }
         }
@@ -558,42 +720,17 @@ class ChatDetailScreen(
             if (bytes != null && ext != null) {
                 scope.launch {
                     try {
-                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { isUploadingMedia = true; chatUploadProgress = 0f }
                         val mime = when (ext.lowercase()) {
                             "m4a" -> "audio/mp4"
                             "wav" -> "audio/wav"
                             "ogg" -> "audio/ogg"
                             else -> "audio/mpeg"
                         }
-                        val url = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                            com.nephclick.eyefield.utils.R2Uploader.uploadMedia(bytes, "chat", mime, ext) { sent, total ->
-                                val pct = if (total > 0) sent.toFloat() / total.toFloat() else 0f
-                                kotlinx.coroutines.runBlocking { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { chatUploadProgress = pct } }
-                            }
-                        }
                         val safeName = (displayName ?: "Audio.$ext").replace("|", " ")
-                        val newAudioMsg = ChatMessage(
-                            id = generateUUID(),
-                            roomId = roomId,
-                            senderId = currentUserId,
-                            text = "Audio: $safeName",
-                            mediaUrl = url,
-                            createdAt = getIsoTimestamp()
-                        )
-                        pendingIds.add(newAudioMsg.id)
-                        val updated = messages + newAudioMsg
-                        messages = updated
-                        try {
-                            com.nephclick.eyefield.utils.PersistentCache.saveString(
-                                "cached_chat_messages_$roomId",
-                                kotlinx.serialization.json.Json.encodeToString(updated)
-                            )
-                        } catch (_: Exception) {}
-                        com.nephclick.eyefield.Supabase.sendMessage(newAudioMsg, isPrivate = isPrivacyMode)
-                        pendingIds.remove(newAudioMsg.id)
-                        handlePostSendDisappear(newAudioMsg)
-                    } catch (e: Exception) { println("Audio upload failed: ${e.message}") } finally {
-                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { isUploadingMedia = false }
+                        sendChatMedia(bytes, mime, ext, com.nephclick.eyefield.utils.ChatMediaKind.AUDIO, "Audio: $safeName", "audio")
+                    } catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        println("Attachment send failed: ${e.message}")
                     }
                 }
             }
@@ -760,8 +897,8 @@ class ChatDetailScreen(
                                 com.nephclick.eyefield.utils.PersistentCache.saveString("privacy_mode_${roomId}", flag)
                                 com.nephclick.eyefield.utils.PersistentCache.saveString("privacy_mode_user_${otherUser.id}", flag)
                                 if (isPrivacyMode) {
-                                    // Set boundary timestamp so earlier Normal-Mode messages & calls are NEVER deleted
-                                    val now = com.nephclick.eyefield.utils.getCurrentTimeMillis()
+                                    // Set boundary timestamp (with 30s clock-skew grace) so earlier Normal-Mode messages are protected
+                                    val now = (com.nephclick.eyefield.utils.getCurrentTimeMillis() - 30_000L).coerceAtLeast(0L)
                                     privacyActivatedAt = now
                                     com.nephclick.eyefield.utils.PersistentCache.saveString("privacy_activated_at_$roomId", now.toString())
                                 }
@@ -784,7 +921,11 @@ class ChatDetailScreen(
                             }
                         }
                         IconButton(
-                            onClick = { navigator?.push(com.nephclick.eyefield.ui.calls.CallScreen(otherUser, isVideoCall = false, isIncoming = false)) },
+                            onClick = {
+                                com.nephclick.eyefield.ui.calls.CallOverlayManager.launch(
+                                    com.nephclick.eyefield.ui.calls.ActiveCallRequest(otherUser, isVideoCall = false, isIncoming = false)
+                                )
+                            },
                             modifier = Modifier.size(36.dp)
                         ) {
                             androidx.compose.foundation.Image(
@@ -795,7 +936,11 @@ class ChatDetailScreen(
                             )
                         }
                         IconButton(
-                            onClick = { navigator?.push(com.nephclick.eyefield.ui.calls.CallScreen(otherUser, isVideoCall = true, isIncoming = false)) },
+                            onClick = {
+                                com.nephclick.eyefield.ui.calls.CallOverlayManager.launch(
+                                    com.nephclick.eyefield.ui.calls.ActiveCallRequest(otherUser, isVideoCall = true, isIncoming = false)
+                                )
+                            },
                             modifier = Modifier.size(36.dp)
                         ) {
                             androidx.compose.foundation.Image(
@@ -809,10 +954,11 @@ class ChatDetailScreen(
                             onClick = { showSearchPopup = true },
                             modifier = Modifier.size(36.dp)
                         ) {
-                            androidx.compose.foundation.Image(
-                                org.jetbrains.compose.resources.painterResource(Res.drawable.binder),
-                                contentDescription = stringResource(Res.string.binder),
-                                modifier = Modifier.size(20.dp)
+                            Icon(
+                                imageVector = AppIcons.Search,
+                                contentDescription = stringResource(Res.string.search_messages),
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp)
                             )
                         }
                         Box {
@@ -884,14 +1030,6 @@ class ChatDetailScreen(
                             }
                         }
                     }
-                    if (isUploadingMedia) {
-                        LinearProgressIndicator(
-                            progress = { chatUploadProgress },
-                            modifier = Modifier.fillMaxWidth().height(3.dp),
-                            color = MaterialTheme.colorScheme.primary,
-                            trackColor = MaterialTheme.colorScheme.surfaceVariant
-                        )
-                    }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 0.5.dp)
                 }
             },
@@ -934,11 +1072,29 @@ class ChatDetailScreen(
                             }
                         }
                         if (isRecording) {
-                            // Live animated recording waveform bar
+                            // Live animated recording bar with pulsing dot, equalizer, slide-to-cancel shimmer & growing trash icon
+                            val recAnim = rememberInfiniteTransition(label = "recBarAnim")
+                            val recDotAlpha by recAnim.animateFloat(
+                                initialValue = 0.25f,
+                                targetValue = 1f,
+                                animationSpec = infiniteRepeatable(tween(550, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+                                label = "recDotAlpha"
+                            )
+                            val slideHintOffset by recAnim.animateFloat(
+                                initialValue = 4f,
+                                targetValue = -6f,
+                                animationSpec = infiniteRepeatable(tween(900, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+                                label = "slideHintOffset"
+                            )
+                            val cancelProgress = (-recordingDragOffsetX / 120f).coerceIn(0f, 1f)
+                            val isFrRec = com.nephclick.eyefield.utils.GlobalState.currentLanguage.value == "fr"
                             Surface(
                                 shape = RoundedCornerShape(24.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant,
-                                border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.45f)),
+                                color = if (cancelProgress > 0.65f) Color(0xFFEF4444).copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant,
+                                border = androidx.compose.foundation.BorderStroke(
+                                    width = if (cancelProgress > 0.5f) 1.5.dp else 1.dp,
+                                    color = Color(0xFFEF4444).copy(alpha = 0.45f + cancelProgress * 0.45f)
+                                ),
                                 modifier = Modifier.fillMaxWidth().height(54.dp)
                             ) {
                                 Row(
@@ -947,12 +1103,29 @@ class ChatDetailScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(10.dp)
-                                                .clip(CircleShape)
-                                                .background(Color(0xFFEF4444))
-                                        )
+                                        if (cancelProgress > 0.25f && !isRecordingLocked) {
+                                            // Growing trash icon as user slides left to cancel
+                                            val trashScale = 0.75f + (cancelProgress * 0.55f)
+                                            Icon(
+                                                imageVector = AppIcons.Trash,
+                                                contentDescription = stringResource(Res.string.cancel),
+                                                tint = Color(0xFFEF4444),
+                                                modifier = Modifier
+                                                    .size(22.dp)
+                                                    .graphicsLayer {
+                                                        scaleX = trashScale
+                                                        scaleY = trashScale
+                                                        rotationZ = -cancelProgress * 18f
+                                                    }
+                                            )
+                                        } else {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(10.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Color(0xFFEF4444).copy(alpha = recDotAlpha))
+                                            )
+                                        }
                                         Spacer(Modifier.width(8.dp))
                                         Text(
                                             text = "${recordingSeconds / 60}:${(recordingSeconds % 60).toString().padStart(2, '0')}",
@@ -963,17 +1136,22 @@ class ChatDetailScreen(
                                     }
                                     // Live animated waveform bars
                                     Row(
-                                        modifier = Modifier.weight(1f).padding(horizontal = 12.dp),
+                                        modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally)
                                     ) {
                                         waveformBars.forEach { level ->
+                                            val barH by animateFloatAsState(
+                                                targetValue = (8f + (level * 22f)),
+                                                animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
+                                                label = "waveBarH"
+                                            )
                                             Box(
                                                 modifier = Modifier
                                                     .width(3.dp)
-                                                    .height((8 + (level * 22)).dp)
+                                                    .height(barH.dp)
                                                     .clip(RoundedCornerShape(2.dp))
-                                                    .background(MaterialTheme.colorScheme.primary)
+                                                    .background(if (cancelProgress > 0.65f) Color(0xFFEF4444) else MaterialTheme.colorScheme.primary)
                                             )
                                         }
                                     }
@@ -995,10 +1173,18 @@ class ChatDetailScreen(
                                         }
                                     } else {
                                         Text(
-                                            text = stringResource(Res.string.slide_up_to_lock),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1
+                                            text = if (cancelProgress > 0.65f) {
+                                                if (isFrRec) "Relâcher pour annuler" else "Release to cancel"
+                                            } else {
+                                                if (isFrRec) "◀ Glisser pour annuler" else "◀ Slide to cancel"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = if (cancelProgress > 0.65f) Color(0xFFEF4444) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            modifier = Modifier.graphicsLayer {
+                                                translationX = slideHintOffset + (recordingDragOffsetX * 0.18f).coerceIn(-24f, 0f)
+                                                alpha = (1f - cancelProgress * 0.35f).coerceIn(0.65f, 1f)
+                                            }
                                         )
                                     }
                                 }
@@ -1057,38 +1243,14 @@ class ChatDetailScreen(
                         audioRecorder.stopRecording { bytes ->
                             if (bytes != null && bytes.isNotEmpty()) {
                                 scope.launch {
-                                    isUploadingMedia = true
                                     try {
-                                        val url = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                                            com.nephclick.eyefield.utils.R2Uploader.uploadMedia(bytes, "chat", "audio/mp4", "m4a")
-                                        }
-                                        val newVoiceNote = ChatMessage(
-                                            id = generateUUID(),
-                                            roomId = roomId,
-                                            senderId = currentUserId,
-                                            text = "Field Voice Note",
-                                            mediaUrl = url,
-                                            createdAt = getIsoTimestamp()
-                                        )
-                                        pendingIds.add(newVoiceNote.id)
-                                        val updated = messages + newVoiceNote
-                                        messages = updated
-                                        try {
-                                            com.nephclick.eyefield.utils.PersistentCache.saveString(
-                                                "cached_chat_messages_$roomId",
-                                                kotlinx.serialization.json.Json.encodeToString(updated)
-                                            )
-                                        } catch (_: Exception) {}
-                                        com.nephclick.eyefield.Supabase.sendMessage(newVoiceNote, isPrivate = isPrivacyMode)
-                                        pendingIds.remove(newVoiceNote.id)
-                                        handlePostSendDisappear(newVoiceNote)
+                                        sendChatMedia(bytes, "audio/mp4", "m4a", com.nephclick.eyefield.utils.ChatMediaKind.VOICE_NOTE, "Field Voice Note", "voice")
                                         if (timelineEntries.isNotEmpty()) {
                                             listState.animateScrollToItem(timelineEntries.lastIndex)
                                         }
-                                    } catch (e: Throwable) {
-                                        println("Voice note upload failed: ${e.message}")
-                                    } finally {
-                                        isUploadingMedia = false
+                                    } catch (e: Exception) {
+                                        if (e is kotlinx.coroutines.CancellationException) throw e
+                                        println("Attachment send failed: ${e.message}")
                                     }
                                 }
                             }
@@ -1118,60 +1280,155 @@ class ChatDetailScreen(
                             }
                         }
                     } else {
-                        Surface(
+                        val micScale by animateFloatAsState(
+                            targetValue = if (isRecording) 1.24f else 1f,
+                            animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
+                            label = "micScale"
+                        )
+                        val micPulseTransition = rememberInfiniteTransition(label = "micPulse")
+                        val pulseRing1 by micPulseTransition.animateFloat(
+                            initialValue = 1f,
+                            targetValue = 1.65f,
+                            animationSpec = infiniteRepeatable(tween(950, easing = FastOutSlowInEasing), RepeatMode.Restart),
+                            label = "pulseRing1"
+                        )
+                        val pulseRingAlpha by micPulseTransition.animateFloat(
+                            initialValue = 0.45f,
+                            targetValue = 0f,
+                            animationSpec = infiniteRepeatable(tween(950, easing = FastOutSlowInEasing), RepeatMode.Restart),
+                            label = "pulseRingAlpha"
+                        )
+                        val lockProgress = (-recordingDragOffsetY / 90f).coerceIn(0f, 1f)
+                        val micOffsetX by animateFloatAsState(
+                            targetValue = if (isRecording && !isRecordingLocked) recordingDragOffsetX.coerceIn(-70f, 0f) * 0.45f else 0f,
+                            animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
+                            label = "micOffsetX"
+                        )
+                        val micOffsetY by animateFloatAsState(
+                            targetValue = if (isRecording && !isRecordingLocked) recordingDragOffsetY.coerceIn(-60f, 0f) * 0.45f else 0f,
+                            animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
+                            label = "micOffsetY"
+                        )
+                        Box(
                             modifier = Modifier.size(48.dp),
-                            shape = CircleShape,
-                            color = if (isRecording) Color(0xFFEF4444) else MaterialTheme.colorScheme.primary,
-                            shadowElevation = 2.dp
+                            contentAlignment = Alignment.Center
                         ) {
-                            Box(
+                            // Floating Slide-Up-to-Lock pill above mic button while recording
+                            if (isRecording && !isRecordingLocked) {
+                                Surface(
+                                    shape = RoundedCornerShape(18.dp),
+                                    color = if (lockProgress > 0.7f) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
+                                    shadowElevation = 6.dp,
+                                    border = androidx.compose.foundation.BorderStroke(
+                                        1.dp,
+                                        if (lockProgress > 0.7f) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                                    ),
+                                    modifier = Modifier
+                                        .graphicsLayer {
+                                            translationY = -175f - (lockProgress * 36f)
+                                            scaleX = 0.92f + lockProgress * 0.22f
+                                            scaleY = 0.92f + lockProgress * 0.22f
+                                        }
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = AppIcons.Lock,
+                                            contentDescription = "Lock",
+                                            tint = if (lockProgress > 0.7f) Color.White else MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Text(
+                                            text = "▲",
+                                            fontSize = 8.sp,
+                                            color = if (lockProgress > 0.7f) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                                // Expanding pulsing red ripple ring
+                                Box(
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .graphicsLayer {
+                                            scaleX = pulseRing1
+                                            scaleY = pulseRing1
+                                            translationX = micOffsetX
+                                            translationY = micOffsetY
+                                        }
+                                        .clip(CircleShape)
+                                        .background(Color(0xFFEF4444).copy(alpha = pulseRingAlpha))
+                                )
+                            }
+                            Surface(
                                 modifier = Modifier
-                                    .fillMaxSize()
-                                    .pointerInput(hasAudioPermission) {
-                                        awaitEachGesture {
-                                            val down = awaitFirstDown(requireUnconsumed = false)
-                                            if (!hasAudioPermission) {
-                                                audioPermissionLauncher()
-                                                return@awaitEachGesture
-                                            }
-                                            isRecording = true
-                                            isRecordingLocked = false
-                                            recordingDragOffsetX = 0f
-                                            recordingDragOffsetY = 0f
-                                            audioRecorder.startRecording()
+                                    .size(48.dp)
+                                    .graphicsLayer {
+                                        scaleX = micScale
+                                        scaleY = micScale
+                                        translationX = micOffsetX
+                                        translationY = micOffsetY
+                                    },
+                                shape = CircleShape,
+                                color = if (isRecording) Color(0xFFEF4444) else MaterialTheme.colorScheme.primary,
+                                shadowElevation = if (isRecording) 8.dp else 2.dp
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .pointerInput(hasAudioPermission) {
+                                            awaitEachGesture {
+                                                val down = awaitFirstDown(requireUnconsumed = false)
+                                                if (!hasAudioPermission) {
+                                                    audioPermissionLauncher()
+                                                    return@awaitEachGesture
+                                                }
+                                                haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                                                isRecording = true
+                                                isRecordingLocked = false
+                                                recordingDragOffsetX = 0f
+                                                recordingDragOffsetY = 0f
+                                                audioRecorder.startRecording()
 
-                                            var locked = false
-                                            var cancelled = false
-                                            drag(down.id) { change ->
-                                                val dx = change.position.x - change.previousPosition.x
-                                                val dy = change.position.y - change.previousPosition.y
-                                                recordingDragOffsetX += dx
-                                                recordingDragOffsetY += dy
-                                                if (recordingDragOffsetY < -90f && !locked) {
-                                                    // Dragged up: lock hands-free recording!
-                                                    locked = true
-                                                    isRecordingLocked = true
-                                                } else if (recordingDragOffsetX < -120f && !locked) {
-                                                    // Dragged left: cancel recording
-                                                    cancelled = true
-                                                    isRecording = false
-                                                    audioRecorder.stopRecording { _ -> }
+                                                var locked = false
+                                                var cancelled = false
+                                                drag(down.id) { change ->
+                                                    val dx = change.position.x - change.previousPosition.x
+                                                    val dy = change.position.y - change.previousPosition.y
+                                                    recordingDragOffsetX += dx
+                                                    recordingDragOffsetY += dy
+                                                    if (recordingDragOffsetY < -90f && !locked) {
+                                                        // Dragged up: lock hands-free recording!
+                                                        locked = true
+                                                        isRecordingLocked = true
+                                                        haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                                                    } else if (recordingDragOffsetX < -120f && !locked) {
+                                                        // Dragged left: cancel recording
+                                                        cancelled = true
+                                                        isRecording = false
+                                                        haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                                                        audioRecorder.stopRecording { _ -> }
+                                                    }
+                                                }
+
+                                                recordingDragOffsetX = 0f
+                                                recordingDragOffsetY = 0f
+                                                if (!locked && !cancelled && isRecording) {
+                                                    stopAndSendVoiceNote()
                                                 }
                                             }
-
-                                            if (!locked && !cancelled && isRecording) {
-                                                stopAndSendVoiceNote()
-                                            }
-                                        }
-                                    },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                androidx.compose.foundation.Image(
-                                    painter = org.jetbrains.compose.resources.painterResource(Res.drawable.microphone),
-                                    contentDescription = stringResource(Res.string.voice_note),
-                                    modifier = Modifier.size(24.dp),
-                                    colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(if (isRecording) Color.White else MaterialTheme.colorScheme.onPrimary)
-                                )
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    androidx.compose.foundation.Image(
+                                        painter = org.jetbrains.compose.resources.painterResource(Res.drawable.microphone),
+                                        contentDescription = stringResource(Res.string.voice_note),
+                                        modifier = Modifier.size(24.dp),
+                                        colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(if (isRecording) Color.White else MaterialTheme.colorScheme.onPrimary)
+                                    )
+                                }
                             }
                         }
                     }
@@ -1264,6 +1521,43 @@ class ChatDetailScreen(
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                     state = listState
                 ) {
+                    isEndToEndEncrypted?.let { encrypted ->
+                        item(key = "e2e_notice") {
+                            Box(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (encrypted) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
+                                    else MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
+                                    modifier = Modifier.widthIn(max = 340.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = AppIcons.ShieldLock,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(14.dp),
+                                            tint = if (encrypted) MaterialTheme.colorScheme.onSecondaryContainer
+                                            else MaterialTheme.colorScheme.onErrorContainer
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = if (encrypted) stringResource(Res.string.e2e_chat_encrypted, otherUser.displayName())
+                                            else stringResource(Res.string.e2e_chat_not_encrypted, otherUser.displayName()),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                            color = if (encrypted) MaterialTheme.colorScheme.onSecondaryContainer
+                                            else MaterialTheme.colorScheme.onErrorContainer
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                     itemsIndexed(
                         items = timelineEntries,
                         key = { index, entry ->
@@ -1315,9 +1609,9 @@ class ChatDetailScreen(
                                         modifier = Modifier
                                             .widthIn(min = 190.dp, max = maxBubbleWidth)
                                             .clickable {
-                                                navigator?.push(
-                                                    com.nephclick.eyefield.ui.calls.CallScreen(
-                                                        otherUser,
+                                                com.nephclick.eyefield.ui.calls.CallOverlayManager.launch(
+                                                    com.nephclick.eyefield.ui.calls.ActiveCallRequest(
+                                                        otherUser = otherUser,
                                                         isVideoCall = callLog.callType == "video",
                                                         isIncoming = false
                                                     )
@@ -1359,9 +1653,36 @@ class ChatDetailScreen(
                                                     maxLines = 1
                                                 )
                                                 Spacer(modifier = Modifier.height(2.dp))
+                                                val callEndMs = com.nephclick.eyefield.utils.parseIsoToEpochMillis(callLog.endedAt)
+                                                    .takeIf { it > 0L }
+                                                    ?: com.nephclick.eyefield.utils.parseIsoToEpochMillis(callLog.createdAt)
+                                                val callRemainingSecs = if (
+                                                    isPrivacyMode &&
+                                                    callLog.callStatus !in listOf("initiated", "ringing") &&
+                                                    callLog.callStatus != "accepted" &&
+                                                    callEndMs > 0L
+                                                ) {
+                                                    val elapsed = (currentClockTime - callEndMs).coerceAtLeast(0L)
+                                                    ((5_000L - elapsed + 999L) / 1000L).coerceIn(0L, 5L)
+                                                } else null
                                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                                     androidx.compose.material3.Icon(imageVector = if (isOutgoing) com.nephclick.eyefield.ui.components.AppIcons.ArrowUpRight else com.nephclick.eyefield.ui.components.AppIcons.ArrowDownLeft, contentDescription = null, tint = if (isMissed) Color(0xFFEF4444) else Color.Gray, modifier = Modifier.size(12.dp))
                                                     Spacer(modifier = Modifier.width(4.dp))
+                                                    if (callRemainingSecs != null) {
+                                                        Icon(
+                                                            imageVector = AppIcons.Timer,
+                                                            contentDescription = null,
+                                                            tint = if (callRemainingSecs <= 10L) Color(0xFFEF4444) else MaterialTheme.colorScheme.primary,
+                                                            modifier = Modifier.size(12.dp)
+                                                        )
+                                                        Spacer(modifier = Modifier.width(3.dp))
+                                                        Text(
+                                                            text = "${callRemainingSecs}s · ",
+                                                            fontSize = 11.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = if (callRemainingSecs <= 10L) Color(0xFFEF4444) else MaterialTheme.colorScheme.primary
+                                                        )
+                                                    }
                                                     Text(
                                                         text = try {
                                                             val str = callLog.createdAt ?: ""
@@ -1389,8 +1710,52 @@ class ChatDetailScreen(
                             is ChatTimelineEntry.MessageItem -> {
                                 val message = entry.message
                                 val isMine = message.senderId == currentUserId
-                        Row(
+                        var rawSwipeX by remember(message.id) { mutableStateOf(0f) }
+                        var replyTriggered by remember(message.id) { mutableStateOf(false) }
+                        val animatedSwipeX by animateFloatAsState(
+                            targetValue = rawSwipeX,
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioMediumBouncy,
+                                stiffness = Spring.StiffnessMediumLow
+                            ),
+                            label = "replySwipeX"
+                        )
+                        val replyProgress = (animatedSwipeX / 68f).coerceIn(0f, 1f)
+                        Box(
                             modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                            contentAlignment = Alignment.CenterStart
+                        ) {
+                            // Animated circular Reply badge that scales & fades in behind the sliding bubble
+                            if (animatedSwipeX > 4f) {
+                                val badgeScale = 0.45f + (replyProgress * 0.65f)
+                                Box(
+                                    modifier = Modifier
+                                        .padding(start = 6.dp)
+                                        .size(34.dp)
+                                        .graphicsLayer {
+                                            scaleX = badgeScale
+                                            scaleY = badgeScale
+                                            alpha = replyProgress
+                                        }
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (replyProgress >= 0.92f) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = AppIcons.ArrowForward,
+                                        contentDescription = "Reply",
+                                        tint = if (replyProgress >= 0.92f) Color.White else MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .graphicsLayer { translationX = animatedSwipeX },
                             horizontalArrangement = if (isMine) Arrangement.End else Arrangement.Start
                         ) {
                             Surface(
@@ -1405,15 +1770,24 @@ class ChatDetailScreen(
                                         )
                                     }
                                     .pointerInput(message.id) {
-                                        var swipeAccum = 0f
                                         detectHorizontalDragGestures(
-                                            onDragEnd = { swipeAccum = 0f },
-                                            onHorizontalDrag = { _, dragAmount ->
-                                                swipeAccum += dragAmount
-                                                if (swipeAccum > 65f) {
-                                                    haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                                            onDragEnd = {
+                                                if (rawSwipeX >= 58f || replyTriggered) {
                                                     replyReference = message
-                                                    swipeAccum = 0f
+                                                }
+                                                rawSwipeX = 0f
+                                                replyTriggered = false
+                                            },
+                                            onDragCancel = {
+                                                rawSwipeX = 0f
+                                                replyTriggered = false
+                                            },
+                                            onHorizontalDrag = { _, dragAmount ->
+                                                val next = (rawSwipeX + dragAmount * 0.85f).coerceIn(0f, 84f)
+                                                rawSwipeX = next
+                                                if (next >= 62f && !replyTriggered) {
+                                                    replyTriggered = true
+                                                    haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
                                                 }
                                             }
                                         )
@@ -1444,14 +1818,32 @@ class ChatDetailScreen(
                                         val isSharedAudioFile = message.text.startsWith("Audio:") || message.text != "Field Voice Note"
                                         val mediaUrl = message.mediaUrl
                                         val ext = mediaUrl?.substringAfterLast(".", "mp3") ?: "mp3"
+                                        val audioKind = if (isSharedAudioFile) com.nephclick.eyefield.utils.ChatMediaKind.AUDIO else com.nephclick.eyefield.utils.ChatMediaKind.VOICE_NOTE
                                         var localAudioPath by remember(mediaUrl) {
                                             mutableStateOf(
-                                                if (mediaUrl != null) com.nephclick.eyefield.utils.LocalMediaManager.getLocalFilePath(mediaUrl, ext) else null
+                                                if (mediaUrl != null) com.nephclick.eyefield.utils.LocalMediaManager.findLocalCopy(mediaUrl, ext, audioKind) else null
                                             )
                                         }
                                         var isDownloadingAudio by remember(mediaUrl) { mutableStateOf(false) }
                                         var audioDlProgress by remember(mediaUrl) { mutableStateOf(0f) }
+                                        var audioUnavailable by remember(mediaUrl) { mutableStateOf(false) }
+                                        val audioResendText = stringResource(if (isSharedAudioFile) Res.string.resend_request_audio else Res.string.resend_request_voice)
+                                        // Normal chats keep voice notes on the phone (EyeField folder) so they play offline
+                                        LaunchedEffect(mediaUrl, isPrivacyMode) {
+                                            if (mediaUrl != null && localAudioPath == null && !isPrivacyMode && !isSharedAudioFile &&
+                                                mediaUrl.startsWith("http") && com.nephclick.eyefield.utils.NetworkMonitor.isOnline.value
+                                            ) {
+                                                when (val r = com.nephclick.eyefield.utils.LocalMediaManager.downloadChatMedia(mediaUrl, ext, audioKind, isPrivate = false)) {
+                                                    is com.nephclick.eyefield.utils.MediaDownload.Saved -> localAudioPath = r.path
+                                                    com.nephclick.eyefield.utils.MediaDownload.NotAvailable -> audioUnavailable = true
+                                                    else -> {}
+                                                }
+                                            }
+                                        }
 
+                                        if (audioUnavailable && localAudioPath == null) {
+                                            MediaUnavailableNotice(isMine = isMine, otherName = otherUser.displayName(), onAskResend = { sendQuickText(audioResendText) })
+                                        } else
                                         // Receiver downloads shared audio files first (WhatsApp-style); sender & voice notes play inline immediately
                                         if (!isMine && isSharedAudioFile && localAudioPath == null && mediaUrl != null) {
                                             Column(
@@ -1461,7 +1853,11 @@ class ChatDetailScreen(
                                                         if (!isDownloadingAudio) {
                                                             isDownloadingAudio = true
                                                             scope.launch {
-                                                                localAudioPath = com.nephclick.eyefield.utils.LocalMediaManager.downloadToDevice(mediaUrl, ext) { p -> audioDlProgress = p }
+                                                                when (val r = com.nephclick.eyefield.utils.LocalMediaManager.downloadChatMedia(mediaUrl, ext, audioKind, isPrivacyMode) { p -> audioDlProgress = p }) {
+                                                                    is com.nephclick.eyefield.utils.MediaDownload.Saved -> localAudioPath = r.path
+                                                                    com.nephclick.eyefield.utils.MediaDownload.NotAvailable -> audioUnavailable = true
+                                                                    else -> {}
+                                                                }
                                                                 isDownloadingAudio = false
                                                             }
                                                         }
@@ -1604,20 +2000,49 @@ class ChatDetailScreen(
                                             }
                                         }
                                     } else if (message.mediaUrl?.endsWith(".jpg") == true || message.mediaUrl?.endsWith(".png") == true) {
-                                        AsyncImage(
-                                            model = message.mediaUrl,
-                                            contentDescription = stringResource(Res.string.image_attachment),
-                                            modifier = Modifier.fillMaxWidth().heightIn(min = 140.dp, max = 220.dp).clip(RoundedCornerShape(8.dp)).clickable { fullScreenImageUrl = message.mediaUrl },
-                                            contentScale = ContentScale.Crop
-                                        )
+                                        val imageUrl = message.mediaUrl!!
+                                        val imageExt = imageUrl.substringAfterLast(".", "jpg")
+                                        var localImage by remember(imageUrl) {
+                                            mutableStateOf(com.nephclick.eyefield.utils.LocalMediaManager.findLocalCopy(imageUrl, imageExt, com.nephclick.eyefield.utils.ChatMediaKind.IMAGE))
+                                        }
+                                        var imageUnavailable by remember(imageUrl) { mutableStateOf(false) }
+                                        val photoResendText = stringResource(Res.string.resend_request_photo)
+                                        // Normal chats save photos in the EyeField Images folder (like WhatsApp), so they show offline
+                                        LaunchedEffect(imageUrl, isPrivacyMode) {
+                                            if (localImage == null && !isPrivacyMode && imageUrl.startsWith("http") &&
+                                                com.nephclick.eyefield.utils.NetworkMonitor.isOnline.value
+                                            ) {
+                                                when (val r = com.nephclick.eyefield.utils.LocalMediaManager.downloadChatMedia(imageUrl, imageExt, com.nephclick.eyefield.utils.ChatMediaKind.IMAGE, isPrivate = false)) {
+                                                    is com.nephclick.eyefield.utils.MediaDownload.Saved -> localImage = r.path
+                                                    com.nephclick.eyefield.utils.MediaDownload.NotAvailable -> imageUnavailable = true
+                                                    else -> {}
+                                                }
+                                            }
+                                        }
+                                        if (imageUnavailable && localImage == null) {
+                                            MediaUnavailableNotice(isMine = isMine, otherName = otherUser.displayName(), onAskResend = { sendQuickText(photoResendText) })
+                                        } else {
+                                            val imageSource = localImage ?: imageUrl
+                                            AsyncImage(
+                                                model = imageSource,
+                                                contentDescription = stringResource(Res.string.image_attachment),
+                                                modifier = Modifier.fillMaxWidth().heightIn(min = 140.dp, max = 220.dp).clip(RoundedCornerShape(8.dp)).clickable { fullScreenImageUrl = imageSource },
+                                                contentScale = ContentScale.Crop
+                                            )
+                                        }
                                     } else if (message.mediaUrl?.endsWith(".mp4") == true) {
                                         val mediaUrl = message.mediaUrl!!
-                                        var localPath by remember(mediaUrl) { mutableStateOf(com.nephclick.eyefield.utils.LocalMediaManager.getLocalFilePath(mediaUrl, "mp4")) }
+                                        var localPath by remember(mediaUrl) { mutableStateOf(com.nephclick.eyefield.utils.LocalMediaManager.findLocalCopy(mediaUrl, "mp4", com.nephclick.eyefield.utils.ChatMediaKind.VIDEO)) }
                                         var isDownloading by remember(mediaUrl) { mutableStateOf(false) }
                                         var dlProgress by remember(mediaUrl) { mutableStateOf(0f) }
+                                        var videoUnavailable by remember(mediaUrl) { mutableStateOf(false) }
+                                        val videoResendText = stringResource(Res.string.resend_request_video)
 
-                                        // Sender plays inline directly; Receiver downloads on-device first then plays inline in the in-app VideoPlayer
-                                        if (isMine || localPath != null) {
+                                        // Saved on the phone (EyeField folder) -> plays offline. Not on the phone: the sender streams
+                                        // it, the receiver downloads it first (again, if they deleted it from their storage).
+                                        if (videoUnavailable && localPath == null) {
+                                            MediaUnavailableNotice(isMine = isMine, otherName = otherUser.displayName(), onAskResend = { sendQuickText(videoResendText) })
+                                        } else if ((isMine && mediaUrl.startsWith("http")) || localPath != null) {
                                             val videoSource = localPath ?: mediaUrl
                                             Box(
                                                 modifier = Modifier
@@ -1653,7 +2078,11 @@ class ChatDetailScreen(
                                                         if (!isDownloading) {
                                                             isDownloading = true
                                                             scope.launch {
-                                                                localPath = com.nephclick.eyefield.utils.LocalMediaManager.downloadToDevice(mediaUrl, "mp4") { p -> dlProgress = p }
+                                                                when (val r = com.nephclick.eyefield.utils.LocalMediaManager.downloadChatMedia(mediaUrl, "mp4", com.nephclick.eyefield.utils.ChatMediaKind.VIDEO, isPrivacyMode) { p -> dlProgress = p }) {
+                                                                    is com.nephclick.eyefield.utils.MediaDownload.Saved -> localPath = r.path
+                                                                    com.nephclick.eyefield.utils.MediaDownload.NotAvailable -> videoUnavailable = true
+                                                                    else -> {}
+                                                                }
                                                                 isDownloading = false
                                                             }
                                                         }
@@ -1700,10 +2129,14 @@ class ChatDetailScreen(
                                         val mediaUrl = message.mediaUrl!!
                                         val ext = mediaUrl.substringAfterLast(".", "pdf")
                                         val platformCtx = com.nephclick.eyefield.ui.home.LocalPlatformContext()
-                                        var localPath by remember(mediaUrl) { mutableStateOf(com.nephclick.eyefield.utils.LocalMediaManager.getLocalFilePath(mediaUrl, ext)) }
+                                        var localPath by remember(mediaUrl) { mutableStateOf(com.nephclick.eyefield.utils.LocalMediaManager.findLocalCopy(mediaUrl, ext, com.nephclick.eyefield.utils.ChatMediaKind.DOCUMENT)) }
                                         var isDownloading by remember(mediaUrl) { mutableStateOf(false) }
                                         var dlProgress by remember(mediaUrl) { mutableStateOf(0f) }
-                                        Column(
+                                        var docUnavailable by remember(mediaUrl) { mutableStateOf(false) }
+                                        val docResendText = stringResource(Res.string.resend_request_document)
+                                        if (docUnavailable && localPath == null) {
+                                            MediaUnavailableNotice(isMine = isMine, otherName = otherUser.displayName(), onAskResend = { sendQuickText(docResendText) })
+                                        } else Column(
                                             horizontalAlignment = Alignment.CenterHorizontally,
                                             modifier = Modifier.fillMaxWidth().clickable {
                                                 if (localPath != null) {
@@ -1711,7 +2144,14 @@ class ChatDetailScreen(
                                                 } else if (!isDownloading) {
                                                     isDownloading = true
                                                     scope.launch {
-                                                        localPath = com.nephclick.eyefield.utils.LocalMediaManager.downloadToDevice(mediaUrl, ext) { p -> dlProgress = p }
+                                                        when (val r = com.nephclick.eyefield.utils.LocalMediaManager.downloadChatMedia(mediaUrl, ext, com.nephclick.eyefield.utils.ChatMediaKind.DOCUMENT, isPrivacyMode) { p -> dlProgress = p }) {
+                                                            is com.nephclick.eyefield.utils.MediaDownload.Saved -> {
+                                                                localPath = r.path
+                                                                com.nephclick.eyefield.utils.LocalMediaManager.openLocalFile(platformCtx, r.path, ext)
+                                                            }
+                                                            com.nephclick.eyefield.utils.MediaDownload.NotAvailable -> docUnavailable = true
+                                                            else -> {}
+                                                        }
                                                         isDownloading = false
                                                     }
                                                 }
@@ -2007,13 +2447,21 @@ class ChatDetailScreen(
                                         )
                                         if (isMine) {
                                             Spacer(modifier = Modifier.width(4.dp))
-                                            val isSentToServer = message.id !in pendingIds
-                                            val checkIcon = when {
-                                                message.isRead -> AppIcons.DoubleCheck
-                                                isSentToServer && isOtherUserOnline -> AppIcons.DoubleCheck
-                                                else -> AppIcons.SingleCheck
+                                            val isSentToServer = message.id !in pendingIds && message.id !in outboxQueuedIds
+                                            // True receipts (not guessed from "online"): one tick = sent, two grey =
+                                            // delivered to their phone, two blue = read, clock = still sending.
+                                            val receipt = com.nephclick.eyefield.models.messageReceipt(
+                                                isRead = message.isRead,
+                                                deliveredAt = message.deliveredAt,
+                                                isOnServer = isSentToServer
+                                            )
+                                            val checkIcon = when (receipt) {
+                                                com.nephclick.eyefield.models.MessageReceipt.READ,
+                                                com.nephclick.eyefield.models.MessageReceipt.DELIVERED -> AppIcons.DoubleCheck
+                                                com.nephclick.eyefield.models.MessageReceipt.SENT -> AppIcons.SingleCheck
+                                                com.nephclick.eyefield.models.MessageReceipt.PENDING -> AppIcons.Timer
                                             }
-                                            val checkTint = if (message.isRead) Color(0xFF34B7F1) else Color.White.copy(alpha = 0.78f)
+                                            val checkTint = if (receipt == com.nephclick.eyefield.models.MessageReceipt.READ) Color(0xFF34B7F1) else Color.White.copy(alpha = 0.78f)
                                             Icon(
                                                 imageVector = checkIcon,
                                                 contentDescription = stringResource(Res.string.read_receipt),
@@ -2022,24 +2470,29 @@ class ChatDetailScreen(
                                             )
                                         }
                                         if (isPrivacyMode) {
-                                            Spacer(modifier = Modifier.width(6.dp))
                                             if (!isMine) {
-                                                val readTime = messageReadTimes[message.id] ?: currentClockTime
-                                                val remainingSec = (60 - (currentClockTime - readTime) / 1000).coerceAtLeast(0)
-                                                Icon(
-                                                    imageVector = AppIcons.Timer,
-                                                    contentDescription = null,
-                                                    tint = Color(0xFFEF4444),
-                                                    modifier = Modifier.size(11.dp)
-                                                )
-                                                Spacer(modifier = Modifier.width(2.dp))
-                                                Text(
-                                                    text = "${remainingSec}s",
-                                                    color = Color(0xFFEF4444),
-                                                    fontSize = 10.sp,
-                                                    fontWeight = FontWeight.Bold
-                                                )
+                                                val msgCreatedMs = com.nephclick.eyefield.utils.parseIsoToEpochMillis(message.createdAt)
+                                                val isExpiringMsg = msgCreatedMs == 0L || msgCreatedMs >= privacyActivatedAt
+                                                if (isExpiringMsg) {
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    val readTime = privacySeenAt(message) ?: currentClockTime
+                                                    val remainingSec = (60 - ((currentClockTime - readTime).coerceAtLeast(0L) / 1000)).coerceIn(0, 60)
+                                                    Icon(
+                                                        imageVector = AppIcons.Timer,
+                                                        contentDescription = null,
+                                                        tint = Color(0xFFEF4444),
+                                                        modifier = Modifier.size(11.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(2.dp))
+                                                    Text(
+                                                        text = "${remainingSec}s",
+                                                        color = Color(0xFFEF4444),
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Bold
+                                                    )
+                                                }
                                             } else {
+                                                Spacer(modifier = Modifier.width(6.dp))
                                                 val sentAt = senderSentTimes[message.id]
                                                 if (sentAt != null) {
                                                     val remainingSenderSec = (5 - (currentClockTime - sentAt) / 1000).coerceIn(0, 5)
@@ -2071,6 +2524,369 @@ class ChatDetailScreen(
                             }
                         }
                         }
+                        }
+                    }
+                }
+
+                if (isUploadingMedia) {
+                    item(key = "uploading_media_sender_bubble") {
+                        LaunchedEffect(isUploadingMedia) {
+                            val targetIdx = timelineEntries.size
+                            if (targetIdx >= 0) {
+                                try { listState.animateScrollToItem(targetIdx) } catch (_: Exception) {}
+                            }
+                        }
+                        val isDark = com.nephclick.eyefield.utils.GlobalState.isDarkMode.value ?: androidx.compose.foundation.isSystemInDarkTheme()
+                        val bubbleBg = if (isDark) Color(0xFF132A1E) else MaterialTheme.colorScheme.primary
+                        val bubbleBorder = if (isDark) androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF2D6A4F).copy(alpha = 0.7f)) else null
+                        val accentColor = if (isDark) Color(0xFF4ADE80) else Color.White
+                        val mediaFrameBg = if (isDark) Color(0xFF0B1410) else Color(0xFF0F172A)
+
+                        val infiniteTransition = rememberInfiniteTransition(label = "uploadAnim")
+                        val wavePhase by infiniteTransition.animateFloat(
+                            initialValue = 0f,
+                            targetValue = (2.0 * kotlin.math.PI).toFloat(),
+                            animationSpec = infiniteRepeatable(
+                                animation = tween(1100, easing = LinearEasing),
+                                repeatMode = RepeatMode.Restart
+                            ),
+                            label = "wavePhase"
+                        )
+                        val shimmerPos by infiniteTransition.animateFloat(
+                            initialValue = -0.4f,
+                            targetValue = 1.4f,
+                            animationSpec = infiniteRepeatable(
+                                animation = tween(1500, easing = LinearEasing),
+                                repeatMode = RepeatMode.Restart
+                            ),
+                            label = "shimmerPos"
+                        )
+                        val pulseScale by infiniteTransition.animateFloat(
+                            initialValue = 0.92f,
+                            targetValue = 1.08f,
+                            animationSpec = infiniteRepeatable(
+                                animation = tween(700, easing = FastOutSlowInEasing),
+                                repeatMode = RepeatMode.Reverse
+                            ),
+                            label = "pulseScale"
+                        )
+
+                        val pct = (chatUploadProgress.coerceIn(0f, 1f) * 100).toInt()
+                        val isVideo = uploadingMediaType == "video"
+                        val isPhoto = uploadingMediaType == "image"
+                        val isVoiceOrAudio = uploadingMediaType == "voice" || uploadingMediaType == "audio"
+                        val isFrUpload = com.nephclick.eyefield.utils.GlobalState.currentLanguage.value == "fr"
+                        val uploadIcon = when (uploadingMediaType) {
+                            "voice", "audio" -> AppIcons.Mic
+                            "video" -> AppIcons.VideoCam
+                            "document" -> AppIcons.Document
+                            else -> AppIcons.Camera
+                        }
+                        val uploadLabel = when (uploadingMediaType) {
+                            "voice" -> if (isFrUpload) (if (pct < 100) "Note vocale" else "Finalisation...") else (if (pct < 100) "Voice note" else "Finalizing...")
+                            "audio" -> if (isFrUpload) (if (pct < 100) "Audio" else "Finalisation...") else (if (pct < 100) "Audio" else "Finalizing...")
+                            "video" -> if (isFrUpload) (if (pct < 100) "Envoi vidéo..." else "Finalisation...") else (if (pct < 100) "Sending video..." else "Finalizing video...")
+                            "document" -> if (isFrUpload) (if (pct < 100) "Envoi fichier..." else "Finalisation...") else (if (pct < 100) "Sending document..." else "Finalizing...")
+                            else -> if (isFrUpload) (if (pct < 100) "Envoi photo..." else "Finalisation...") else (if (pct < 100) "Sending photo..." else "Finalizing...")
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 6.dp),
+                                color = bubbleBg,
+                                border = bubbleBorder,
+                                shadowElevation = 3.dp,
+                                modifier = Modifier.widthIn(min = 220.dp, max = maxBubbleWidth)
+                            ) {
+                                if (isVideo) {
+                                    // VIDEO: Dark cinema frame with animated filmstrip dots, sweeping shimmer & glowing ring
+                                    Column(modifier = Modifier.padding(6.dp)) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(168.dp)
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .background(
+                                                    androidx.compose.ui.graphics.Brush.linearGradient(
+                                                        colors = listOf(
+                                                            mediaFrameBg,
+                                                            Color(0xFF1B4332).copy(alpha = 0.55f),
+                                                            mediaFrameBg
+                                                        ),
+                                                        start = androidx.compose.ui.geometry.Offset(shimmerPos * 420f - 180f, 0f),
+                                                        end = androidx.compose.ui.geometry.Offset(shimmerPos * 420f + 180f, 220f)
+                                                    )
+                                                ),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            // Animated filmstrip sprocket bars top & bottom
+                                            Row(
+                                                modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                repeat(8) { idx ->
+                                                    val lit = ((shimmerPos * 8f).toInt() % 8 == idx)
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .width(14.dp)
+                                                            .height(5.dp)
+                                                            .clip(RoundedCornerShape(2.dp))
+                                                            .background(if (lit) accentColor.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.16f))
+                                                    )
+                                                }
+                                            }
+                                            // Cancel button (top-right)
+                                            IconButton(
+                                                onClick = { isUploadingMedia = false },
+                                                modifier = Modifier.align(Alignment.TopEnd).padding(top = 14.dp, end = 6.dp).size(26.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.55f))
+                                            ) {
+                                                Icon(imageVector = AppIcons.Close, contentDescription = "Cancel", tint = Color.White, modifier = Modifier.size(14.dp))
+                                            }
+                                            // Center glowing progress ring
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(66.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Color.Black.copy(alpha = 0.65f)),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                if (chatUploadProgress > 0.01f) {
+                                                    CircularProgressIndicator(
+                                                        progress = { chatUploadProgress.coerceIn(0.03f, 1f) },
+                                                        modifier = Modifier.size(56.dp),
+                                                        color = accentColor,
+                                                        trackColor = Color.White.copy(alpha = 0.2f),
+                                                        strokeWidth = 3.5.dp
+                                                    )
+                                                } else {
+                                                    CircularProgressIndicator(
+                                                        modifier = Modifier.size(56.dp),
+                                                        color = accentColor,
+                                                        trackColor = Color.White.copy(alpha = 0.2f),
+                                                        strokeWidth = 3.5.dp
+                                                    )
+                                                }
+                                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                                    Icon(imageVector = AppIcons.VideoCam, contentDescription = null, tint = accentColor, modifier = Modifier.size(15.dp))
+                                                    Text(text = "$pct%", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                                }
+                                            }
+                                            Row(
+                                                modifier = Modifier
+                                                    .align(Alignment.BottomStart)
+                                                    .padding(8.dp)
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(Color.Black.copy(alpha = 0.6f))
+                                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
+                                                Icon(imageVector = uploadIcon, contentDescription = null, tint = accentColor, modifier = Modifier.size(13.dp))
+                                                Text(text = uploadLabel, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                                            }
+                                        }
+                                    }
+                                } else if (isPhoto) {
+                                    // IMAGE: Soft vertical scan-beam reveal shimmer + circular progress ring
+                                    Column(modifier = Modifier.padding(6.dp)) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(164.dp)
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .background(
+                                                    androidx.compose.ui.graphics.Brush.verticalGradient(
+                                                        colors = listOf(
+                                                            mediaFrameBg,
+                                                            Color(0xFF1E3A5F).copy(alpha = 0.55f),
+                                                            mediaFrameBg
+                                                        ),
+                                                        startY = shimmerPos * 320f - 110f,
+                                                        endY = shimmerPos * 320f + 110f
+                                                    )
+                                                ),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            IconButton(
+                                                onClick = { isUploadingMedia = false },
+                                                modifier = Modifier.align(Alignment.TopEnd).padding(6.dp).size(26.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.55f))
+                                            ) {
+                                                Icon(imageVector = AppIcons.Close, contentDescription = "Cancel", tint = Color.White, modifier = Modifier.size(14.dp))
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(62.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Color.Black.copy(alpha = 0.6f)),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                if (chatUploadProgress > 0.01f) {
+                                                    CircularProgressIndicator(
+                                                        progress = { chatUploadProgress.coerceIn(0.03f, 1f) },
+                                                        modifier = Modifier.size(52.dp),
+                                                        color = accentColor,
+                                                        trackColor = Color.White.copy(alpha = 0.22f),
+                                                        strokeWidth = 3.5.dp
+                                                    )
+                                                } else {
+                                                    CircularProgressIndicator(
+                                                        modifier = Modifier.size(52.dp),
+                                                        color = accentColor,
+                                                        trackColor = Color.White.copy(alpha = 0.22f),
+                                                        strokeWidth = 3.5.dp
+                                                    )
+                                                }
+                                                Text(text = "$pct%", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                            }
+                                            Row(
+                                                modifier = Modifier
+                                                    .align(Alignment.BottomStart)
+                                                    .padding(8.dp)
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(Color.Black.copy(alpha = 0.58f))
+                                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
+                                                Icon(imageVector = uploadIcon, contentDescription = null, tint = accentColor, modifier = Modifier.size(13.dp))
+                                                Text(text = uploadLabel, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                                            }
+                                        }
+                                    }
+                                } else if (isVoiceOrAudio) {
+                                    // VOICE NOTE / AUDIO: Live dancing equalizer waveform bars + pulsing mic ring
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(44.dp)
+                                                .clip(CircleShape)
+                                                .background(accentColor.copy(alpha = 0.16f)),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            if (chatUploadProgress > 0.01f) {
+                                                CircularProgressIndicator(
+                                                    progress = { chatUploadProgress.coerceIn(0.04f, 1f) },
+                                                    modifier = Modifier.size(38.dp),
+                                                    color = accentColor,
+                                                    trackColor = Color.White.copy(alpha = 0.22f),
+                                                    strokeWidth = 3.dp
+                                                )
+                                            } else {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(38.dp),
+                                                    color = accentColor,
+                                                    trackColor = Color.White.copy(alpha = 0.22f),
+                                                    strokeWidth = 3.dp
+                                                )
+                                            }
+                                            Icon(
+                                                imageVector = AppIcons.Mic,
+                                                contentDescription = null,
+                                                tint = accentColor,
+                                                modifier = Modifier.size((16f * pulseScale).dp)
+                                            )
+                                        }
+                                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth().height(26.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                val baseBars = listOf(0.35f, 0.7f, 0.5f, 0.9f, 0.45f, 0.8f, 0.6f, 0.95f, 0.4f, 0.75f, 0.55f, 0.85f, 0.4f, 0.65f, 0.5f, 0.7f)
+                                                val filledCount = ((chatUploadProgress.coerceIn(0f, 1f)) * baseBars.size).toInt()
+                                                baseBars.forEachIndexed { idx, baseH ->
+                                                    val dynamicWave = (kotlin.math.sin(wavePhase.toDouble() + idx * 0.65).toFloat() * 0.28f)
+                                                    val animatedH = (baseH + dynamicWave).coerceIn(0.22f, 1f)
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .weight(1f)
+                                                            .fillMaxHeight(animatedH)
+                                                            .clip(RoundedCornerShape(3.dp))
+                                                            .background(
+                                                                if (idx <= filledCount) accentColor else Color.White.copy(alpha = 0.30f)
+                                                            )
+                                                    )
+                                                }
+                                            }
+                                            Text(
+                                                text = "$uploadLabel · $pct%",
+                                                color = Color.White.copy(alpha = 0.9f),
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                        }
+                                        IconButton(onClick = { isUploadingMedia = false }, modifier = Modifier.size(24.dp)) {
+                                            Icon(imageVector = AppIcons.Close, contentDescription = "Cancel", tint = Color.White.copy(alpha = 0.75f), modifier = Modifier.size(14.dp))
+                                        }
+                                    }
+                                } else {
+                                    // DOCUMENT / LARGE FILE: Pulsing document icon + animated streaming linear progress bar
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(40.dp)
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .background(accentColor.copy(alpha = 0.16f)),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = AppIcons.Document,
+                                                    contentDescription = null,
+                                                    tint = accentColor,
+                                                    modifier = Modifier.size((20f * pulseScale).dp)
+                                                )
+                                            }
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(uploadLabel, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                                Text("$pct%", color = accentColor, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                            }
+                                            IconButton(onClick = { isUploadingMedia = false }, modifier = Modifier.size(24.dp)) {
+                                                Icon(imageVector = AppIcons.Close, contentDescription = "Cancel", tint = Color.White.copy(alpha = 0.75f), modifier = Modifier.size(14.dp))
+                                            }
+                                        }
+                                        // Animated streaming progress bar
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(6.dp)
+                                                .clip(RoundedCornerShape(3.dp))
+                                                .background(Color.White.copy(alpha = 0.18f))
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxHeight()
+                                                    .fillMaxWidth(chatUploadProgress.coerceIn(0.06f, 1f))
+                                                    .clip(RoundedCornerShape(3.dp))
+                                                    .background(
+                                                        androidx.compose.ui.graphics.Brush.horizontalGradient(
+                                                            colors = listOf(
+                                                                accentColor.copy(alpha = 0.7f),
+                                                                Color.White,
+                                                                accentColor
+                                                            ),
+                                                            startX = shimmerPos * 300f - 100f,
+                                                            endX = shimmerPos * 300f + 100f
+                                                        )
+                                                    )
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2078,103 +2894,293 @@ class ChatDetailScreen(
         }
 
         if (showSearchPopup) {
-            AlertDialog(
+            androidx.compose.ui.window.Dialog(
                 onDismissRequest = { showSearchPopup = false },
-                modifier = Modifier.fillMaxWidth(0.95f),
-                shape = RoundedCornerShape(24.dp),
-                containerColor = MaterialTheme.colorScheme.surface,
-                title = {
-                    Text(
-                        stringResource(Res.string.search_messages_title),
-                        color = MaterialTheme.colorScheme.onSurface,
-                        fontWeight = FontWeight.Bold
-                    )
-                },
-                text = {
-                    Column {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            OutlinedTextField(
-                                value = searchQuery,
-                                onValueChange = { searchQuery = it },
-                                placeholder = { Text(stringResource(Res.string.search_messages)) },
-                                modifier = Modifier.weight(1f),
-                                trailingIcon = {
-                                    IconButton(onClick = { showDatePicker = true }) {
-                                        androidx.compose.foundation.Image(
-                                            painter = org.jetbrains.compose.resources.painterResource(Res.drawable.calendar),
-                                            contentDescription = stringResource(Res.string.select_date),
-                                            modifier = Modifier.size(24.dp)
+                properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(28.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    shadowElevation = 10.dp,
+                    modifier = Modifier.fillMaxWidth(0.93f)
+                ) {
+                    Column(modifier = Modifier.padding(20.dp)) {
+                        // Header
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                                    modifier = Modifier.size(36.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = AppIcons.Search,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(18.dp)
                                         )
                                     }
                                 }
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(16.dp))
-                        ScrollableTabRow(
-                            selectedTabIndex = selectedSearchTab,
-                            edgePadding = 0.dp
-                        ) {
-                            searchTabs.forEachIndexed { index, title ->
-                                Tab(
-                                    selected = selectedSearchTab == index,
-                                    onClick = { selectedSearchTab = index },
-                                    text = { Text(title) }
+                                Text(
+                                    text = stringResource(Res.string.search_messages_title),
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.onSurface
                                 )
                             }
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier.size(32.dp).clickable { showSearchPopup = false }
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = AppIcons.Close,
+                                        contentDescription = stringResource(Res.string.close),
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
                         }
-                        Spacer(modifier = Modifier.height(16.dp))
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        // Rounded Pill Search Bar + Calendar Date Filter
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                placeholder = {
+                                    Text(
+                                        stringResource(Res.string.search_messages),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        fontSize = 14.sp
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = AppIcons.Search,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                },
+                                trailingIcon = if (searchQuery.isNotEmpty()) {
+                                    {
+                                        IconButton(onClick = { searchQuery = "" }) {
+                                            Icon(
+                                                imageVector = AppIcons.Close,
+                                                contentDescription = "Clear",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+                                } else null,
+                                singleLine = true,
+                                shape = RoundedCornerShape(16.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                    focusedBorderColor = MaterialTheme.colorScheme.primary,
+                                    unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
+                                    focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                                    unfocusedTextColor = MaterialTheme.colorScheme.onSurface
+                                ),
+                                modifier = Modifier.weight(1f)
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = if (selectedDateFilter != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                                border = androidx.compose.foundation.BorderStroke(
+                                    1.dp,
+                                    if (selectedDateFilter != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                                ),
+                                modifier = Modifier.size(52.dp).clickable { showDatePicker = true }
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    androidx.compose.foundation.Image(
+                                        painter = org.jetbrains.compose.resources.painterResource(Res.drawable.calendar),
+                                        contentDescription = stringResource(Res.string.select_date),
+                                        modifier = Modifier.size(22.dp),
+                                        colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(
+                                            if (selectedDateFilter != null) Color.White else MaterialTheme.colorScheme.primary
+                                        )
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        // Pill Filter Chips (EyeField sage/forest design language)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            searchTabs.forEachIndexed { index, title ->
+                                val isSelected = selectedSearchTab == index
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                                    border = androidx.compose.foundation.BorderStroke(
+                                        1.dp,
+                                        if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                                    ),
+                                    modifier = Modifier.clickable { selectedSearchTab = index }
+                                ) {
+                                    Text(
+                                        text = title,
+                                        color = if (isSelected) Color.White else MaterialTheme.colorScheme.onSurface,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        // Results list
                         if (filteredMessages.isEmpty()) {
-                            Box(modifier = Modifier.fillMaxWidth().height(160.dp), contentAlignment = Alignment.Center) {
-                                Text("${stringResource(Res.string.no_results_found_for)}${searchTabs[selectedSearchTab]}", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                modifier = Modifier.fillMaxWidth().height(150.dp)
+                            ) {
+                                Column(
+                                    modifier = Modifier.fillMaxSize().padding(16.dp),
+                                    verticalArrangement = Arrangement.Center,
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Icon(
+                                        imageVector = AppIcons.Search,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                                        modifier = Modifier.size(28.dp)
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Text(
+                                        text = "${stringResource(Res.string.no_results_found_for)}${searchTabs[selectedSearchTab]}",
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
                             }
                         } else {
-                            LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 280.dp)) {
+                            LazyColumn(
+                                modifier = Modifier.fillMaxWidth().heightIn(max = 290.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
                                 items(filteredMessages) { message ->
                                     val index = filteredMessages.indexOf(message)
-                                    Column(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp).clickable {
-                                        replyReference = message
-                                        showSearchPopup = false
-                                        scope.launch { listState.animateScrollToItem(index) }
-                                    }) {
-                                        if (message.mediaUrl?.endsWith(".jpg") == true || message.mediaUrl?.endsWith(".png") == true) {
-                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                AsyncImage(model = message.mediaUrl, contentDescription = null, modifier = Modifier.size(40.dp).clip(RoundedCornerShape(4.dp)), contentScale = ContentScale.Crop)
-                                                Spacer(modifier = Modifier.width(8.dp))
-                                                Text(stringResource(Res.string.image_attachment), style = MaterialTheme.typography.bodyMedium, color = if (isDarkMode) Color.White else Color.Black)
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.48f),
+                                        border = androidx.compose.foundation.BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                replyReference = message
+                                                showSearchPopup = false
+                                                scope.launch { listState.animateScrollToItem(index) }
                                             }
-                                        } else if (message.mediaUrl?.endsWith(".mp4") == true) {
-                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                androidx.compose.material3.Icon(imageVector = com.nephclick.eyefield.ui.components.AppIcons.VideoCam, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(24.dp))
-                                                Spacer(modifier = Modifier.width(8.dp))
-                                                Text(stringResource(Res.string.video_attachment), style = MaterialTheme.typography.bodyMedium, color = if (isDarkMode) Color.White else Color.Black)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            when {
+                                                message.mediaUrl?.endsWith(".jpg") == true || message.mediaUrl?.endsWith(".png") == true -> {
+                                                    AsyncImage(
+                                                        model = message.mediaUrl,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)),
+                                                        contentScale = ContentScale.Crop
+                                                    )
+                                                }
+                                                message.mediaUrl?.endsWith(".mp4") == true -> {
+                                                    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f), modifier = Modifier.size(36.dp)) {
+                                                        Box(contentAlignment = Alignment.Center) {
+                                                            Icon(imageVector = AppIcons.VideoCam, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                                        }
+                                                    }
+                                                }
+                                                message.mediaUrl?.endsWith(".pdf") == true || message.mediaUrl?.endsWith(".doc") == true || message.mediaUrl?.endsWith(".docx") == true -> {
+                                                    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f), modifier = Modifier.size(36.dp)) {
+                                                        Box(contentAlignment = Alignment.Center) {
+                                                            Icon(imageVector = AppIcons.Document, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                                        }
+                                                    }
+                                                }
+                                                message.mediaUrl?.endsWith(".mp3") == true || message.mediaUrl?.endsWith(".m4a") == true -> {
+                                                    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f), modifier = Modifier.size(36.dp)) {
+                                                        Box(contentAlignment = Alignment.Center) {
+                                                            Icon(imageVector = AppIcons.Mic, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                                        }
+                                                    }
+                                                }
                                             }
-                                        } else if (message.mediaUrl?.endsWith(".pdf") == true || message.mediaUrl?.endsWith(".doc") == true || message.mediaUrl?.endsWith(".docx") == true) {
-                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                androidx.compose.material3.Icon(imageVector = com.nephclick.eyefield.ui.components.AppIcons.Document, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(24.dp))
-                                                Spacer(modifier = Modifier.width(8.dp))
-                                                Text(stringResource(Res.string.document_attachment), style = MaterialTheme.typography.bodyMedium, color = if (isDarkMode) Color.White else Color.Black)
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                val previewText = when {
+                                                    message.mediaUrl?.endsWith(".jpg") == true || message.mediaUrl?.endsWith(".png") == true -> stringResource(Res.string.image_attachment)
+                                                    message.mediaUrl?.endsWith(".mp4") == true -> stringResource(Res.string.video_attachment)
+                                                    message.mediaUrl?.endsWith(".pdf") == true || message.mediaUrl?.endsWith(".doc") == true || message.mediaUrl?.endsWith(".docx") == true -> stringResource(Res.string.document_attachment)
+                                                    message.mediaUrl?.endsWith(".mp3") == true || message.mediaUrl?.endsWith(".m4a") == true -> "Voice Note"
+                                                    else -> message.text
+                                                }
+                                                Text(
+                                                    text = previewText,
+                                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Spacer(modifier = Modifier.height(2.dp))
+                                                Text(
+                                                    text = message.createdAt?.take(16)?.replace("T", " ") ?: "",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
                                             }
-                                        } else if (message.mediaUrl?.endsWith(".mp3") == true) {
-                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                androidx.compose.material3.Icon(imageVector = com.nephclick.eyefield.ui.components.AppIcons.Mic, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(24.dp))
-                                                Spacer(modifier = Modifier.width(8.dp))
-                                                Text("Voice Note", style = MaterialTheme.typography.bodyMedium, color = if (isDarkMode) Color.White else Color.Black)
-                                            }
-                                        } else {
-                                            Text(message.text, style = MaterialTheme.typography.bodyMedium, color = if (isDarkMode) Color.White else Color.Black)
                                         }
-                                        Text(message.createdAt ?: "", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
-                                        HorizontalDivider(modifier = Modifier.padding(top = 4.dp))
                                     }
                                 }
                             }
                         }
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        Button(
+                            onClick = { showSearchPopup = false },
+                            shape = RoundedCornerShape(16.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = Color.White
+                            ),
+                            modifier = Modifier.fillMaxWidth().height(46.dp)
+                        ) {
+                            Text(stringResource(Res.string.close), fontWeight = FontWeight.Bold)
+                        }
                     }
-                },
-                confirmButton = {
-                    TextButton(onClick = { showSearchPopup = false }) { Text(stringResource(Res.string.close)) }
                 }
-            )
+            }
         }
 
         if (showDatePicker) {
@@ -2417,19 +3423,32 @@ class ChatDetailScreen(
             }
         }
 
-        // First-time Privacy Mode Onboarding Dialog with Automatic Voice Narration + Mute Toggle
+        // First-time Privacy Mode Onboarding Dialog with Custom EN/FR MP3 Voice Narration + Mute Toggle
         if (showPrivacyOnboarding) {
             val narrationScript = stringResource(Res.string.privacy_onboarding_body)
             val activeLang = com.nephclick.eyefield.utils.GlobalState.currentLanguage.value
-            LaunchedEffect(showPrivacyOnboarding, isNarrationMuted) {
+            val onboardingAudioPlayer = remember { com.nephclick.eyefield.utils.AudioPlayer() }
+            val voiceAssetName = if (activeLang == "fr") "privacy_onboarding_fr.mp3" else "privacy_onboarding_en.mp3"
+
+            DisposableEffect(Unit) {
+                onDispose {
+                    onboardingAudioPlayer.stop()
+                    speechNarrator.stop()
+                }
+            }
+
+            LaunchedEffect(showPrivacyOnboarding, isNarrationMuted, voiceAssetName) {
                 if (showPrivacyOnboarding && !isNarrationMuted) {
-                    speechNarrator.speak(narrationScript, activeLang)
+                    speechNarrator.stop()
+                    onboardingAudioPlayer.play(voiceAssetName, isRingtone = false)
                 } else {
+                    onboardingAudioPlayer.stop()
                     speechNarrator.stop()
                 }
             }
             AlertDialog(
                 onDismissRequest = {
+                    onboardingAudioPlayer.stop()
                     speechNarrator.stop()
                     showPrivacyOnboarding = false
                     com.nephclick.eyefield.utils.PersistentCache.saveString("seen_privacy_onboarding", "true")
@@ -2468,7 +3487,10 @@ class ChatDetailScreen(
                         OutlinedButton(
                             onClick = {
                                 isNarrationMuted = !isNarrationMuted
-                                if (isNarrationMuted) speechNarrator.stop()
+                                if (isNarrationMuted) {
+                                    onboardingAudioPlayer.stop()
+                                    speechNarrator.stop()
+                                }
                             },
                             shape = RoundedCornerShape(16.dp),
                             modifier = Modifier.fillMaxWidth()
@@ -2483,6 +3505,7 @@ class ChatDetailScreen(
                 confirmButton = {
                     Button(
                         onClick = {
+                            onboardingAudioPlayer.stop()
                             speechNarrator.stop()
                             showPrivacyOnboarding = false
                             com.nephclick.eyefield.utils.PersistentCache.saveString("seen_privacy_onboarding", "true")
@@ -2498,52 +3521,209 @@ class ChatDetailScreen(
         if (showMessageOptions != null) {
             val optMsg = showMessageOptions!!
             val canEdit = !isPrivacyMode && optMsg.senderId == currentUserId && optMsg.mediaUrl.isNullOrBlank()
-            AlertDialog(
-                onDismissRequest = { showMessageOptions = null },
-                modifier = Modifier.widthIn(min = 220.dp, max = 280.dp),
-                containerColor = MaterialTheme.colorScheme.surface,
-                title = { Text(stringResource(Res.string.options), fontSize = 16.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface) },
-                text = {
-                    Column {
-                        TextButton(onClick = { replyReference = optMsg; showMessageOptions = null }) { 
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                androidx.compose.foundation.Image(org.jetbrains.compose.resources.painterResource(Res.drawable.reply), contentDescription = "Reply", modifier = Modifier.size(16.dp), colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(MaterialTheme.colorScheme.primary))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(stringResource(Res.string.reply), color = MaterialTheme.colorScheme.primary) 
-                            }
-                        }
-                        if (canEdit) {
-                            TextButton(onClick = {
-                                editingMessage = optMsg
-                                editMessageText = optMsg.text
-                                showMessageOptions = null
-                            }) {
-                                Text(stringResource(Res.string.edit_message), color = MaterialTheme.colorScheme.onSurface)
-                            }
-                        }
-                        TextButton(onClick = { showMessageOptions = null }) { Text(stringResource(Res.string.forward_message), color = MaterialTheme.colorScheme.onSurface) }
-                        TextButton(onClick = { 
-                            persistHiddenId(optMsg.id)
-                            messages = messages.filter { it.id != optMsg.id }
-                            try {
-                                com.nephclick.eyefield.utils.PersistentCache.saveString(
-                                    "cached_chat_messages_$roomId",
-                                    kotlinx.serialization.json.Json.encodeToString(messages)
+            androidx.compose.ui.window.Dialog(onDismissRequest = { showMessageOptions = null }) {
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    shadowElevation = 10.dp,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        // Compact message preview header
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                                Text(
+                                    text = stringResource(Res.string.options),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.primary
                                 )
-                            } catch (_: Exception) {}
-                            scope.launch {
-                                try {
-                                    com.nephclick.eyefield.Supabase.deleteChatMessage(optMsg.id)
-                                } catch(e: Exception) {}
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = optMsg.text.ifBlank { "Media attachment" },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
-                            showMessageOptions = null 
-                        }) { Text(stringResource(Res.string.delete_message), color = MaterialTheme.colorScheme.error) }
+                        }
+
+                        // Reply
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                            modifier = Modifier.fillMaxWidth().clickable {
+                                replyReference = optMsg
+                                showMessageOptions = null
+                            }
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        androidx.compose.foundation.Image(
+                                            org.jetbrains.compose.resources.painterResource(Res.drawable.reply),
+                                            contentDescription = "Reply",
+                                            modifier = Modifier.size(16.dp),
+                                            colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(MaterialTheme.colorScheme.primary)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = stringResource(Res.string.reply),
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+
+                        // Edit (only when allowed)
+                        if (canEdit) {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                                modifier = Modifier.fillMaxWidth().clickable {
+                                    editingMessage = optMsg
+                                    editMessageText = optMsg.text
+                                    showMessageOptions = null
+                                }
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 11.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                                        modifier = Modifier.size(34.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = AppIcons.Document,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = stringResource(Res.string.edit_message),
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
+
+                        // Forward
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                            modifier = Modifier.fillMaxWidth().clickable { showMessageOptions = null }
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = AppIcons.ArrowUpRight,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = stringResource(Res.string.forward_message),
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+
+                        // Delete
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.error.copy(alpha = 0.08f),
+                            modifier = Modifier.fillMaxWidth().clickable {
+                                persistHiddenId(optMsg.id)
+                                messages = messages.filter { it.id != optMsg.id }
+                                try {
+                                    com.nephclick.eyefield.utils.PersistentCache.saveString(
+                                        "cached_chat_messages_$roomId",
+                                        kotlinx.serialization.json.Json.encodeToString(messages)
+                                    )
+                                } catch (_: Exception) {}
+                                scope.launch {
+                                    try {
+                                        com.nephclick.eyefield.Supabase.deleteChatMessage(optMsg.id)
+                                    } catch (_: Exception) {}
+                                }
+                                showMessageOptions = null
+                            }
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.error.copy(alpha = 0.14f),
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = AppIcons.Trash,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = stringResource(Res.string.delete_message),
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(2.dp))
+
+                        OutlinedButton(
+                            onClick = { showMessageOptions = null },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth().height(42.dp)
+                        ) {
+                            Text(stringResource(Res.string.cancel), fontWeight = FontWeight.SemiBold)
+                        }
                     }
-                },
-                confirmButton = {
-                    TextButton(onClick = { showMessageOptions = null }) { Text(stringResource(Res.string.cancel)) }
                 }
-            )
+            }
         }
 
         // Edit Message Dialog (available when Privacy Mode is OFF)
@@ -2830,62 +4010,6 @@ class ChatDetailScreen(
             }
         }
 
-        if (isUploadingMedia) {
-            androidx.compose.ui.window.Dialog(
-                onDismissRequest = {},
-                properties = androidx.compose.ui.window.DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false)
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(24.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    shadowElevation = 10.dp,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Box(contentAlignment = Alignment.Center, modifier = Modifier.size(74.dp)) {
-                            CircularProgressIndicator(
-                                progress = { chatUploadProgress.coerceIn(0.05f, 1f) },
-                                modifier = Modifier.fillMaxSize(),
-                                color = MaterialTheme.colorScheme.primary,
-                                trackColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
-                                strokeWidth = 5.dp
-                            )
-                            Text(
-                                text = "${(chatUploadProgress * 100).toInt()}%",
-                                fontWeight = FontWeight.Black,
-                                fontSize = 15.sp,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(16.dp))
-                        Text(
-                            text = if (chatUploadProgress < 0.99f) "Sending media..." else "Finalizing...",
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = "Please keep this screen open while your file uploads securely.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                        )
-                        Spacer(modifier = Modifier.height(14.dp))
-                        LinearProgressIndicator(
-                            progress = { chatUploadProgress.coerceIn(0.02f, 1f) },
-                            modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(8.dp)),
-                            color = MaterialTheme.colorScheme.primary,
-                            trackColor = MaterialTheme.colorScheme.surfaceVariant
-                        )
-                    }
-                }
-            }
-        }
-
         if (fullScreenVideoUrl != null) {
             androidx.compose.ui.window.Dialog(
                 onDismissRequest = { fullScreenVideoUrl = null },
@@ -2912,15 +4036,11 @@ class ChatDetailScreen(
         }
 
         if (fullScreenImageUrl != null) {
-            androidx.compose.ui.window.Dialog(onDismissRequest = { fullScreenImageUrl = null }) {
-                Box(modifier = Modifier.fillMaxSize().background(Color.Black).clickable { fullScreenImageUrl = null }, contentAlignment = Alignment.Center) {
-                    AsyncImage(
-                        model = fullScreenImageUrl,
-                        contentDescription = stringResource(Res.string.full_screen_image),
-                        modifier = Modifier.fillMaxWidth().wrapContentHeight()
-                    )
-                }
-            }
+            com.nephclick.eyefield.ui.components.DynamicZoomableImageDialog(
+                imageUrl = fullScreenImageUrl!!,
+                contentDescription = stringResource(Res.string.full_screen_image),
+                onDismiss = { fullScreenImageUrl = null }
+            )
         }
 
         if (showReportDialog) {
@@ -2943,8 +4063,17 @@ class ChatDetailScreen(
                                 value = reportReason.ifBlank { stringResource(Res.string.reason_fraud) },
                                 onValueChange = {},
                                 readOnly = true,
-                                modifier = Modifier.fillMaxWidth().clickable { showReasonDropdown = true },
+                                modifier = Modifier.fillMaxWidth(),
                                 trailingIcon = { Text("▼") }
+                            )
+                            // The text field swallows taps; this transparent layer opens the list
+                            Box(
+                                modifier = Modifier
+                                    .matchParentSize()
+                                    .clickable(
+                                        interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                                        indication = null
+                                    ) { showReasonDropdown = true }
                             )
                             DropdownMenu(expanded = showReasonDropdown, onDismissRequest = { showReasonDropdown = false }) {
                                 reasons.forEach { r ->
@@ -2965,7 +4094,7 @@ class ChatDetailScreen(
                 },
                 confirmButton = {
                     TextButton(onClick = {
-                        val currentUserId = Supabase.client.auth.currentSessionOrNull()?.user?.id
+                        val currentUserId = Supabase.currentUserId()
                         if (currentUserId != null) {
                             scope.launch {
                                 Supabase.createUserReport(com.nephclick.eyefield.models.UserReport(
@@ -3005,6 +4134,38 @@ class ChatDetailScreen(
                 ) {
                     Text(stringResource(Res.string.report_thanks), color = Color.White, modifier = Modifier.padding(16.dp))
                 }
+            }
+        }
+    }
+}
+
+/** A chat attachment that is neither on this phone nor on the server any more. */
+@Composable
+private fun MediaUnavailableNotice(isMine: Boolean, otherName: String, onAskResend: () -> Unit) {
+    val contentColor = if (isMine) Color.White else MaterialTheme.colorScheme.onSurface
+    Column(modifier = Modifier.widthIn(min = 190.dp, max = 250.dp).padding(vertical = 4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                imageVector = AppIcons.Document,
+                contentDescription = null,
+                tint = contentColor.copy(alpha = 0.7f),
+                modifier = Modifier.size(20.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = stringResource(Res.string.media_not_available),
+                color = contentColor.copy(alpha = 0.85f),
+                fontSize = 13.sp
+            )
+        }
+        if (!isMine) {
+            TextButton(onClick = onAskResend, contentPadding = PaddingValues(horizontal = 0.dp, vertical = 2.dp)) {
+                Text(
+                    text = stringResource(Res.string.media_ask_resend, otherName),
+                    color = MaterialTheme.colorScheme.primary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
             }
         }
     }

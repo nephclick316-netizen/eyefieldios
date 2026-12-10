@@ -9,7 +9,9 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -22,6 +24,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -46,6 +49,10 @@ class IncomingCallActivity : ComponentActivity() {
     private var activityWakeLock: PowerManager.WakeLock? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
         applyLockScreenAndWakeFlags()
         super.onCreate(savedInstanceState)
         renderFromIntent(intent)
@@ -97,16 +104,20 @@ class IncomingCallActivity : ComponentActivity() {
         val callLogId = currentIntent?.getStringExtra(IncomingCallService.EXTRA_CALL_LOG_ID) ?: ""
 
         setContent {
-            // Monitor call status so if caller hangs up, lockscreen UI closes automatically
-            LaunchedEffect(callLogId) {
+            // Monitor call status so if caller hangs up, lockscreen UI closes automatically (by id OR roomName)
+            LaunchedEffect(callLogId, roomName) {
                 var elapsedMs = 0L
                 while (elapsedMs < 55_000L) {
-                    delay(1000L)
+                    if (elapsedMs > 0L) delay(1000L)
                     elapsedMs += 1000L
-                    if (callLogId.isNotBlank()) {
+                    if (callLogId.isNotBlank() || roomName.isNotBlank()) {
                         try {
-                            val updated = com.nephclick.eyefield.Supabase.fetchCallLogById(callLogId)
-                            if (updated != null && updated.callStatus in listOf("missed", "ended", "declined")) {
+                            val updated = if (callLogId.isNotBlank()) {
+                                com.nephclick.eyefield.Supabase.fetchCallLogById(callLogId)
+                            } else {
+                                com.nephclick.eyefield.Supabase.fetchLatestCallLogByChannel(roomName)
+                            }
+                            if (updated != null && updated.callStatus in listOf("missed", "ended", "declined", "cancelled")) {
                                 dismissNotificationAndService()
                                 finish()
                                 break
@@ -156,6 +167,7 @@ class IncomingCallActivity : ComponentActivity() {
                         finish()
                     },
                     onDecline = {
+                        com.nephclick.eyefield.telecom.TelecomHelper.endCall(callLogId, android.telecom.DisconnectCause.REJECTED)
                         if (callLogId.isNotBlank()) {
                             @OptIn(DelicateCoroutinesApi::class)
                             GlobalScope.launch(Dispatchers.IO) {
@@ -239,8 +251,7 @@ fun IncomingCallScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
+                .safeDrawingPadding()
                 .padding(horizontal = 24.dp, vertical = 32.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
@@ -342,11 +353,11 @@ fun IncomingCallScreen(
                             .clip(CircleShape)
                             .background(Color(0xFFEF4444))
                     ) {
-                        Image(
-                            painter = painterResource(android.R.drawable.ic_menu_close_clear_cancel),
+                        androidx.compose.material3.Icon(
+                            imageVector = com.nephclick.eyefield.ui.components.AppIcons.Phone,
                             contentDescription = "Decline",
-                            modifier = Modifier.size(32.dp),
-                            colorFilter = ColorFilter.tint(Color.White)
+                            tint = Color.White,
+                            modifier = Modifier.size(32.dp).rotate(135f)
                         )
                     }
                     Spacer(modifier = Modifier.height(8.dp))
@@ -362,11 +373,11 @@ fun IncomingCallScreen(
                             .clip(CircleShape)
                             .background(Color(0xFF22C55E))
                     ) {
-                        Image(
-                            painter = painterResource(android.R.drawable.ic_menu_call),
+                        androidx.compose.material3.Icon(
+                            imageVector = if (isVideoCall) com.nephclick.eyefield.ui.components.AppIcons.VideoCam else com.nephclick.eyefield.ui.components.AppIcons.Phone,
                             contentDescription = "Accept",
-                            modifier = Modifier.size(32.dp),
-                            colorFilter = ColorFilter.tint(Color.White)
+                            tint = Color.White,
+                            modifier = Modifier.size(32.dp)
                         )
                     }
                     Spacer(modifier = Modifier.height(8.dp))

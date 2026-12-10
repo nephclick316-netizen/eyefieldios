@@ -54,6 +54,10 @@ class ChatsScreenModel : ScreenModel {
     private val _chatRooms = MutableStateFlow<List<com.nephclick.eyefield.models.ChatRoom>>(emptyList())
     val chatRooms: StateFlow<List<com.nephclick.eyefield.models.ChatRoom>> = _chatRooms.asStateFlow()
 
+    /** Last message status per room (sent / delivered / read) for the ticks. */
+    private val _lastStatuses = MutableStateFlow<Map<String, com.nephclick.eyefield.models.LastMessageStatus>>(emptyMap())
+    val lastStatuses: StateFlow<Map<String, com.nephclick.eyefield.models.LastMessageStatus>> = _lastStatuses.asStateFlow()
+
     private val _isLoading = MutableStateFlow(true)
     val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
 
@@ -83,8 +87,12 @@ class ChatsScreenModel : ScreenModel {
 
             try {
                 val freshRooms = com.nephclick.eyefield.Supabase.fetchChatRooms(currentUserId)
-                _chatRooms.value = freshRooms
-                PersistentCache.saveString("cached_chat_rooms_$currentUserId", Json.encodeToString(freshRooms))
+                // Never replace the list with an empty one just because the phone is offline
+                if (freshRooms.isNotEmpty() || com.nephclick.eyefield.utils.NetworkMonitor.isOnline.value) {
+                    _chatRooms.value = freshRooms
+                    PersistentCache.saveString("cached_chat_rooms_$currentUserId", Json.encodeToString(freshRooms))
+                }
+                _lastStatuses.value = com.nephclick.eyefield.Supabase.fetchLastMessageStatuses(_chatRooms.value.map { it.id })
             } catch (e: Exception) {
                 // Ignore network errors when offline
             } finally {
@@ -106,6 +114,7 @@ class ChatsScreen : Screen {
         val screenModel = rememberScreenModel { ChatsScreenModel() }
         val rawChatRooms by screenModel.chatRooms.collectAsState()
         val isLoading by screenModel.isLoading.collectAsState()
+        val lastStatuses by screenModel.lastStatuses.collectAsState()
         
         var showNewChatPopup by remember { mutableStateOf(false) }
         var longPressedRoom by remember { mutableStateOf<Pair<com.nephclick.eyefield.models.ChatRoom, Profile>?>(null) }
@@ -122,8 +131,7 @@ class ChatsScreen : Screen {
         val platformContext = com.nephclick.eyefield.ui.home.LocalPlatformContext()
         val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
 
-        val session = Supabase.client.auth.currentSessionOrNull()
-        val currentUserId = session?.user?.id ?: ""
+        val currentUserId = Supabase.currentUserId() ?: "" // remembered while offline too
 
         LaunchedEffect(currentUserId) {
             if (currentUserId.isNotBlank()) {
@@ -400,12 +408,20 @@ class ChatsScreen : Screen {
                                                             style = MaterialTheme.typography.labelSmall,
                                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                                         )
-                                                        if (!isRoomPrivate && !room.lastMessage.isNullOrBlank()) {
+                                                        // Ticks only for a last message *I* sent, with its real state (same
+                                                        // rules as inside the conversation): 1 grey = sent, 2 grey = delivered,
+                                                        // 2 blue = read. No ticks on messages I received.
+                                                        val last = lastStatuses[room.id]
+                                                        if (!isRoomPrivate && !room.lastMessage.isNullOrBlank() && last != null && last.senderId == currentUserId) {
+                                                            val receipt = com.nephclick.eyefield.models.messageReceipt(last.isRead, last.deliveredAt)
                                                             Spacer(modifier = Modifier.width(4.dp))
                                                             Icon(
-                                                                imageVector = com.nephclick.eyefield.ui.components.AppIcons.DoubleCheck,
+                                                                imageVector = if (receipt == com.nephclick.eyefield.models.MessageReceipt.SENT)
+                                                                    com.nephclick.eyefield.ui.components.AppIcons.SingleCheck
+                                                                else com.nephclick.eyefield.ui.components.AppIcons.DoubleCheck,
                                                                 contentDescription = null,
-                                                                tint = Color(0xFF34B7F1),
+                                                                tint = if (receipt == com.nephclick.eyefield.models.MessageReceipt.READ) Color(0xFF34B7F1)
+                                                                    else MaterialTheme.colorScheme.onSurfaceVariant,
                                                                 modifier = Modifier.size(14.dp)
                                                             )
                                                         }
@@ -694,30 +710,46 @@ class ChatsScreen : Screen {
                         } else {
                             LazyColumn(modifier = Modifier.fillMaxSize()) {
                                 items(usersList) { user ->
+                                    val openConversation: () -> Unit = {
+                                        scope.launch {
+                                            val room = Supabase.createOrGetChatRoom(currentUserId, user.id)
+                                            if (room != null) {
+                                                screenModel.loadChats(currentUserId, forceRefresh = true)
+                                                showNewChatPopup = false
+                                                navigator?.push(ChatDetailScreen(room.id, user))
+                                            }
+                                        }
+                                    }
                                     Row(
                                         modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        UserAvatar(
-                                            avatarUrl = user.avatarUrl,
-                                            name = user.displayName(),
-                                            size = 48.dp
-                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .clickable {
+                                                    showNewChatPopup = false
+                                                    navigator?.push(com.nephclick.eyefield.ui.profile.ProfileScreen(user.id))
+                                                }
+                                        ) {
+                                            UserAvatar(
+                                                avatarUrl = user.avatarUrl,
+                                                name = user.displayName(),
+                                                size = 48.dp
+                                            )
+                                        }
                                         Spacer(modifier = Modifier.width(12.dp))
-                                        Column(modifier = Modifier.weight(1f)) {
+                                        Column(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable { openConversation() }
+                                                .padding(vertical = 4.dp)
+                                        ) {
                                             Text(user.displayName(), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             Text("@${user.username ?: user.displayName()}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         }
-                                        IconButton(onClick = {
-                                            scope.launch {
-                                                 val room = Supabase.createOrGetChatRoom(currentUserId, user.id)
-                                                 if (room != null) {
-                                                     screenModel.loadChats(currentUserId, forceRefresh = true)
-                                                     showNewChatPopup = false
-                                                     navigator?.push(ChatDetailScreen(room.id, user))
-                                                 }
-                                            }
-                                        }) {
+                                        IconButton(onClick = { openConversation() }) {
                                             Image(
                                                 painterResource(Res.drawable.chat),
                                                 contentDescription = stringResource(Res.string.message),

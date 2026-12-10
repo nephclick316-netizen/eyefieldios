@@ -130,8 +130,7 @@ class CallsScreen : Screen {
     @Composable
     override fun Content() {
         val navigator = LocalNavigator.current
-        val session = Supabase.client.auth.currentSessionOrNull()
-        val currentUserId = session?.user?.id ?: ""
+        val currentUserId = Supabase.currentUserId() ?: "" // remembered while offline too
 
         val screenModel = rememberScreenModel {
             CallsScreenModel().apply { primeFromCache(currentUserId) }
@@ -167,22 +166,71 @@ class CallsScreen : Screen {
         var isCallPrivacyEnabled by remember {
             mutableStateOf(com.nephclick.eyefield.utils.PersistentCache.getString("call_privacy_global") != "false")
         }
+        var clearedAtMs by remember(currentUserId) {
+            mutableStateOf(
+                com.nephclick.eyefield.utils.PersistentCache.getString("call_logs_cleared_at_$currentUserId")?.toLongOrNull() ?: 0L
+            )
+        }
+        var showClearLogsConfirm by remember { mutableStateOf(false) }
         var currentClockMs by remember { mutableStateOf(com.nephclick.eyefield.utils.getCurrentTimeMillis()) }
-        LaunchedEffect(Unit) {
+        val deletedPrivacyCallIds = remember(currentUserId) {
+            val saved = com.nephclick.eyefield.utils.PersistentCache.getString("deleted_privacy_calls_$currentUserId")
+            val initial = saved?.split(",")?.filter { it.isNotBlank() } ?: emptyList()
+            mutableStateListOf<String>().apply { addAll(initial) }
+        }
+        fun persistDeletedPrivacyCall(id: String) {
+            if (id !in deletedPrivacyCallIds) {
+                deletedPrivacyCallIds.add(id)
+                com.nephclick.eyefield.utils.PersistentCache.saveString(
+                    "deleted_privacy_calls_$currentUserId",
+                    deletedPrivacyCallIds.takeLast(300).joinToString(",")
+                )
+            }
+        }
+        LaunchedEffect(isCallPrivacyEnabled) {
             while (true) {
-                delay(5000)
-                currentClockMs = com.nephclick.eyefield.utils.getCurrentTimeMillis()
+                delay(1000)
+                val now = com.nephclick.eyefield.utils.getCurrentTimeMillis()
+                currentClockMs = now
+                if (isCallPrivacyEnabled && currentUserId.isNotEmpty()) {
+                    val toDelete = callLogs.filter { log ->
+                        if (log.id in deletedPrivacyCallIds) return@filter false
+                        if (log.callStatus in listOf("initiated", "ringing") || log.callStatus == "accepted") return@filter false
+                        val otherId = if (log.callerId == currentUserId) log.receiverId else log.callerId
+                        val isPrivateCall = com.nephclick.eyefield.utils.PersistentCache.getString("privacy_mode_user_$otherId") != "false"
+                        if (!isPrivateCall) return@filter false
+                        val endMs = com.nephclick.eyefield.utils.parseIsoToEpochMillis(log.endedAt)
+                            .takeIf { it > 0L }
+                            ?: com.nephclick.eyefield.utils.parseIsoToEpochMillis(log.createdAt)
+                        endMs > 0L && (now - endMs) >= 5_000L
+                    }
+                    if (toDelete.isNotEmpty()) {
+                        toDelete.forEach { log ->
+                            persistDeletedPrivacyCall(log.id)
+                            launch {
+                                try {
+                                    Supabase.deleteCallLog(log.id)
+                                } catch (_: Exception) {}
+                            }
+                        }
+                    }
+                }
             }
         }
 
         val filteredLogs = callLogs.filter { log ->
+            if (log.id in deletedPrivacyCallIds) return@filter false
+            val createdMs = com.nephclick.eyefield.utils.parseIsoToEpochMillis(log.createdAt)
+            if (clearedAtMs > 0L && (createdMs == 0L || createdMs <= clearedAtMs)) return@filter false
             if (selectedTabIndex == 1 && log.callStatus != "missed") return@filter false
-            // Privacy Mode: completed call logs auto-expire after 60s when Call Privacy Mode is enabled
+            // Privacy Mode: completed call logs count down 5s after call ends and self-delete
             val otherId = if (log.callerId == currentUserId) log.receiverId else log.callerId
             val isPrivateCall = isCallPrivacyEnabled && (com.nephclick.eyefield.utils.PersistentCache.getString("privacy_mode_user_$otherId") != "false")
-            if (isPrivateCall && log.callStatus != "ringing" && log.callStatus != "accepted") {
-                val createdMs = com.nephclick.eyefield.utils.parseIsoToEpochMillis(log.createdAt)
-                if (createdMs > 0L && (currentClockMs - createdMs) > 60_000L) {
+            if (isPrivateCall && log.callStatus !in listOf("initiated", "ringing") && log.callStatus != "accepted") {
+                val endMs = com.nephclick.eyefield.utils.parseIsoToEpochMillis(log.endedAt)
+                    .takeIf { it > 0L }
+                    ?: createdMs
+                if (endMs > 0L && (currentClockMs - endMs) >= 5_000L) {
                     return@filter false
                 }
             }
@@ -360,6 +408,104 @@ class CallsScreen : Screen {
                     )
                 }
 
+                if (filteredLogs.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.error.copy(alpha = 0.10f),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.25f)),
+                            modifier = Modifier.clickable { showClearLogsConfirm = true }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = com.nephclick.eyefield.ui.components.AppIcons.Trash,
+                                    contentDescription = stringResource(Res.string.clear_call_logs),
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = stringResource(Res.string.clear_call_logs),
+                                    color = MaterialTheme.colorScheme.error,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (showClearLogsConfirm) {
+                    AlertDialog(
+                        onDismissRequest = { showClearLogsConfirm = false },
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        shape = RoundedCornerShape(22.dp),
+                        icon = {
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.error.copy(alpha = 0.14f),
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = com.nephclick.eyefield.ui.components.AppIcons.Trash,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+                            }
+                        },
+                        title = {
+                            Text(
+                                text = stringResource(Res.string.clear_call_logs_title),
+                                fontWeight = FontWeight.Bold
+                            )
+                        },
+                        text = {
+                            Text(
+                                text = stringResource(Res.string.clear_call_logs_confirm),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    val nowMs = com.nephclick.eyefield.utils.getCurrentTimeMillis()
+                                    clearedAtMs = nowMs
+                                    com.nephclick.eyefield.utils.PersistentCache.saveString(
+                                        "call_logs_cleared_at_$currentUserId",
+                                        nowMs.toString()
+                                    )
+                                    com.nephclick.eyefield.utils.PersistentCache.saveString(
+                                        "cached_call_logs_$currentUserId",
+                                        "[]"
+                                    )
+                                    showClearLogsConfirm = false
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                                shape = RoundedCornerShape(16.dp)
+                            ) {
+                                Text(stringResource(Res.string.clear_all), color = Color.White, fontWeight = FontWeight.Bold)
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showClearLogsConfirm = false }) {
+                                Text(stringResource(Res.string.cancel), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    )
+                }
+
                 if (isLoading && callLogs.isEmpty()) {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
@@ -450,6 +596,34 @@ class CallsScreen : Screen {
                                                 Spacer(modifier = Modifier.width(6.dp))
                                                 androidx.compose.material3.Icon(imageVector = if (isOutgoing) com.nephclick.eyefield.ui.components.AppIcons.ArrowUpRight else com.nephclick.eyefield.ui.components.AppIcons.ArrowDownLeft, contentDescription = null, tint = if (log.callStatus == "missed" && !isOutgoing) Color.Red else Color.Gray, modifier = Modifier.size(13.dp))
                                                 Spacer(modifier = Modifier.width(4.dp))
+                                                val otherIdForCountdown = if (log.callerId == currentUserId) log.receiverId else log.callerId
+                                                val isPrivateLogRow = isCallPrivacyEnabled && (com.nephclick.eyefield.utils.PersistentCache.getString("privacy_mode_user_$otherIdForCountdown") != "false")
+                                                val logEndMs = com.nephclick.eyefield.utils.parseIsoToEpochMillis(log.endedAt)
+                                                    .takeIf { it > 0L }
+                                                    ?: com.nephclick.eyefield.utils.parseIsoToEpochMillis(log.createdAt)
+                                                val logRemainingSecs = if (
+                                                    isPrivateLogRow &&
+                                                    log.callStatus !in listOf("initiated", "ringing") &&
+                                                    log.callStatus != "accepted" &&
+                                                    logEndMs > 0L
+                                                ) {
+                                                    val elapsed = (currentClockMs - logEndMs).coerceAtLeast(0L)
+                                                    ((5_000L - elapsed + 999L) / 1000L).coerceIn(0L, 5L)
+                                                } else null
+                                                if (logRemainingSecs != null) {
+                                                    androidx.compose.material3.Icon(
+                                                        imageVector = com.nephclick.eyefield.ui.components.AppIcons.Timer,
+                                                        contentDescription = null,
+                                                        tint = Color(0xFFEF4444),
+                                                        modifier = Modifier.size(12.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(3.dp))
+                                                    Text(
+                                                        text = "${logRemainingSecs}s · ",
+                                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
+                                                        color = Color(0xFFEF4444)
+                                                    )
+                                                }
                                                 Text(
                                                     text = log.createdAt?.take(16)?.replace("T", " ") ?: stringResource(Res.string.unknown_time),
                                                     style = MaterialTheme.typography.bodySmall,
@@ -461,7 +635,7 @@ class CallsScreen : Screen {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             IconButton(
                                                 onClick = {
-                                                    navigator?.push(CallScreen(displayProfile, isVideoCall = false, isIncoming = false))
+                                                    CallOverlayManager.launch(ActiveCallRequest(displayProfile, isVideoCall = false, isIncoming = false))
                                                 },
                                                 modifier = Modifier.size(36.dp)
                                             ) {
@@ -474,7 +648,7 @@ class CallsScreen : Screen {
                                             }
                                             IconButton(
                                                 onClick = {
-                                                    navigator?.push(CallScreen(displayProfile, isVideoCall = true, isIncoming = false))
+                                                    CallOverlayManager.launch(ActiveCallRequest(displayProfile, isVideoCall = true, isIncoming = false))
                                                 },
                                                 modifier = Modifier.size(36.dp)
                                             ) {
@@ -578,7 +752,7 @@ class CallsScreen : Screen {
 
                                     IconButton(onClick = {
                                         showContactsSheet = false
-                                        navigator?.push(CallScreen(contact, isVideoCall = false, isIncoming = false))
+                                        CallOverlayManager.launch(ActiveCallRequest(contact, isVideoCall = false, isIncoming = false))
                                     }) {
                                         Image(
                                             painterResource(Res.drawable.phone_call_icon),
@@ -589,7 +763,7 @@ class CallsScreen : Screen {
                                     }
                                     IconButton(onClick = {
                                         showContactsSheet = false
-                                        navigator?.push(CallScreen(contact, isVideoCall = true, isIncoming = false))
+                                        CallOverlayManager.launch(ActiveCallRequest(contact, isVideoCall = true, isIncoming = false))
                                     }) {
                                         Image(
                                             painterResource(Res.drawable.zoom_video),

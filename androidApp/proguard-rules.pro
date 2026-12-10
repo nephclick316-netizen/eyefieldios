@@ -36,6 +36,11 @@
 -keep class kotlinx.serialization.** { *; }
 -keep class com.russhwolf.settings.** { *; }
 -keep class androidx.browser.customtabs.** { *; }
+-keep class androidx.credentials.** { *; }
+-keep class com.google.android.gms.auth.** { *; }
+-keep class com.google.android.libraries.identity.googleid.** { *; }
+-dontwarn androidx.credentials.**
+-dontwarn com.google.android.libraries.identity.googleid.**
 -keep,includedescriptorclasses class io.github.jan.supabase.**$$serializer { *; }
 -keepclassmembers class io.github.jan.supabase.** { *** Companion; }
 -keepclasseswithmembers class io.github.jan.supabase.** { kotlinx.serialization.KSerializer serializer(...); }

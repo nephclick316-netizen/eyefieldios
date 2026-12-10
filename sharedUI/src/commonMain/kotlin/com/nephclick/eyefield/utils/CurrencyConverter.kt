@@ -4,6 +4,45 @@ import kotlin.math.abs
 import kotlin.math.roundToLong
 
 object CurrencyConverter {
+    val supportedCurrencies = listOf(
+        // Africa
+        "BIF", "XOF", "XAF", "ZAR", "UGX", "KES", "TZS", "RWF", "CDF",
+        "NGN", "GHS", "EGP", "MAD", "ETB", "ZMW", "BWP", "MZN", "TND", "DZD",
+        // Europe
+        "EUR", "GBP", "SEK", "NOK", "DKK", "CHF", "PLN", "CZK", "HUF", "RON", "TRY",
+        // Global
+        "USD", "CAD", "AUD", "JPY", "CNY", "INR", "AED"
+    )
+
+    val currencyFlags = mapOf(
+        "BIF" to "🇧🇮", "XOF" to "🇸🇳", "XAF" to "🇨🇲", "ZAR" to "🇿🇦",
+        "UGX" to "🇺🇬", "KES" to "🇰🇪", "TZS" to "🇹🇿", "RWF" to "🇷🇼",
+        "CDF" to "🇨🇩", "NGN" to "🇳🇬", "GHS" to "🇬🇭", "EGP" to "🇪🇬",
+        "MAD" to "🇲🇦", "ETB" to "🇪🇹", "ZMW" to "🇿🇲", "BWP" to "🇧🇼",
+        "MZN" to "🇲🇿", "TND" to "🇹🇳", "DZD" to "🇩🇿",
+        "EUR" to "🇪🇺", "GBP" to "🇬🇧", "SEK" to "🇸🇪", "NOK" to "🇳🇴",
+        "DKK" to "🇩🇰", "CHF" to "🇨🇭", "PLN" to "🇵🇱", "CZK" to "🇨🇿",
+        "HUF" to "🇭🇺", "RON" to "🇷🇴", "TRY" to "🇹🇷",
+        "USD" to "🇺🇸", "CAD" to "🇨🇦", "AUD" to "🇦🇺", "JPY" to "🇯🇵",
+        "CNY" to "🇨🇳", "INR" to "🇮🇳", "AED" to "🇦🇪"
+    )
+
+    val currencyNames = mapOf(
+        "BIF" to "🇧🇮 Burundi (BIF)", "XOF" to "🇸🇳 CFA West (XOF)", "XAF" to "🇨🇲 CFA Central (XAF)",
+        "ZAR" to "🇿🇦 South Africa (ZAR)", "UGX" to "🇺🇬 Uganda (UGX)", "KES" to "🇰🇪 Kenya (KES)",
+        "TZS" to "🇹🇿 Tanzania (TZS)", "RWF" to "🇷🇼 Rwanda (RWF)", "CDF" to "🇨🇩 DR Congo (CDF)",
+        "NGN" to "🇳🇬 Nigeria (NGN)", "GHS" to "🇬🇭 Ghana (GHS)", "EGP" to "🇪🇬 Egypt (EGP)",
+        "MAD" to "🇲🇦 Morocco (MAD)", "ETB" to "🇪🇹 Ethiopia (ETB)", "ZMW" to "🇿🇲 Zambia (ZMW)",
+        "BWP" to "🇧🇼 Botswana (BWP)", "MZN" to "🇲🇿 Mozambique (MZN)", "TND" to "🇹🇳 Tunisia (TND)",
+        "DZD" to "🇩🇿 Algeria (DZD)",
+        "EUR" to "🇪🇺 Euro (EUR)", "GBP" to "🇬🇧 UK Pound (GBP)", "SEK" to "🇸🇪 Sweden (SEK)",
+        "NOK" to "🇳🇴 Norway (NOK)", "DKK" to "🇩🇰 Denmark (DKK)", "CHF" to "🇨🇭 Switzerland (CHF)",
+        "PLN" to "🇵🇱 Poland (PLN)", "CZK" to "🇨🇿 Czechia (CZK)", "HUF" to "🇭🇺 Hungary (HUF)",
+        "RON" to "🇷🇴 Romania (RON)", "TRY" to "🇹🇷 Turkey (TRY)",
+        "USD" to "🇺🇸 US Dollar (USD)", "CAD" to "🇨🇦 Canada (CAD)", "AUD" to "🇦🇺 Australia (AUD)",
+        "JPY" to "🇯🇵 Japan (JPY)", "CNY" to "🇨🇳 China (CNY)", "INR" to "🇮🇳 India (INR)", "AED" to "🇦🇪 UAE (AED)"
+    )
+
     // Approximate rates relative to 1 UGX (overridden dynamically by live daily rates when loaded)
     private val fallbackUgxRates = mapOf(
         "UGX" to 1.0,

@@ -1,3 +1,14 @@
 <resources>
     <string name="app_name">EyeField</string>
+    <string name="ongoing_calls_channel">Ongoing calls</string>
+    <string name="ongoing_calls_channel_desc">Shown while an EyeField call is in progress</string>
+    <string name="ongoing_voice_call">Ongoing voice call</string>
+    <string name="ongoing_video_call">Ongoing video call</string>
+    <string name="hang_up">Hang up</string>
+    <string name="incoming_voice_call">Incoming voice call</string>
+    <string name="incoming_video_call">Incoming video call</string>
+    <string name="decline">Decline</string>
+    <string name="accept">Accept</string>
+    <string name="network_offline">You\'re offline. Showing saved data.</string>
+    <string name="network_back_online">Back online</string>
 </resources>

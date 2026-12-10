@@ -15,4 +15,8 @@ object GlobalState {
     var liveUgxRates = mutableStateOf<Map<String, Double>>(emptyMap())
     var hiddenProductIds = mutableStateOf<Set<String>>(emptySet())
     var hiddenPostIds = mutableStateOf<Set<String>>(emptySet())
+    var pendingProductDeepLinkId = mutableStateOf<String?>(null)
+    var pendingPostDeepLinkId = mutableStateOf<String?>(null)
+    /** Set when the user taps a notification on the status bar: open Echoes' notifications panel. */
+    var openNotificationsRequest = mutableStateOf(false)
 }

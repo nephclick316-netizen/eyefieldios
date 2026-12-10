@@ -17,6 +17,7 @@ kotlinx-coroutines = "1.11.0"
 material3 = "1.11.0-alpha07"
 supabase = "3.2.0-rc-1"
 ktor = "3.0.1"
+cryptography = "0.6.0"
 voyager = "1.1.0-beta03"
 mediaPlayer = "1.0.53"
 livekit = "2.26.0"
@@ -26,6 +27,8 @@ regret = "1.0.0-alpha03"
 peekaboo = "0.5.2"
 
 [libraries]
+cryptography-core = { module = "dev.whyoleg.cryptography:cryptography-core", version.ref = "cryptography" }
+cryptography-provider-optimal = { module = "dev.whyoleg.cryptography:cryptography-provider-optimal", version.ref = "cryptography" }
 kotlin-test = { module = "org.jetbrains.kotlin:kotlin-test", version.ref = "kotlin" }
 kotlin-testJunit = { module = "org.jetbrains.kotlin:kotlin-test-junit", version.ref = "kotlin" }
 junit = { module = "junit:junit", version.ref = "junit" }
@@ -61,6 +64,7 @@ voyager-transitions = { module = "cafe.adriel.voyager:voyager-transitions", vers
 media-player = { module = "network.chaintech:compose-multiplatform-media-player", version.ref = "mediaPlayer" }
 
 supabase-postgrest = { module = "io.github.jan-tennert.supabase:postgrest-kt", version.ref = "supabase" }
+supabase-realtime = { module = "io.github.jan-tennert.supabase:realtime-kt", version.ref = "supabase" }
 livekit-android = { module = "io.livekit:livekit-android", version.ref = "livekit" }
 livekit-android-camerax = { module = "io.livekit:livekit-android-camerax", version.ref = "livekit" }
 livekit-android-track-processors = { module = "io.livekit:livekit-android-track-processors", version.ref = "livekit" }

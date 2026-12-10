@@ -1,4 +1,5 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.jetbrains.kotlin.gradle.plugin.mpp.apple.XCFramework
 
 plugins {
     alias(libs.plugins.kotlinMultiplatform)
@@ -9,6 +10,7 @@ plugins {
 }
 
 kotlin {
+    val xcf = XCFramework("SharedUI")
     listOf(
         iosArm64(),
         iosSimulatorArm64()
@@ -16,6 +18,7 @@ kotlin {
         iosTarget.binaries.framework {
             baseName = "SharedUI"
             isStatic = true
+            xcf.add(this)
         }
     }
     
@@ -46,6 +49,7 @@ kotlin {
             implementation("androidx.appcompat:appcompat:1.6.1")
             implementation(libs.agora.rtc)
             implementation("com.squareup.okhttp3:okhttp:4.11.0")
+            implementation("com.google.android.play:app-update:2.1.0")
             
             // Image Editing & Picking
             implementation(libs.memento.ui)

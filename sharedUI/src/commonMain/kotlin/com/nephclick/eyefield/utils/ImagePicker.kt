@@ -49,7 +49,11 @@ expect fun applyImageAdjustments(
     hue: Float = 0f,
     vignette: Float = 0f,
     skinSmooth: Float = 0f,
-    presetId: String = "original"
+    presetId: String = "original",
+    cropLeft: Float = 0f,
+    cropTop: Float = 0f,
+    cropRight: Float = 1f,
+    cropBottom: Float = 1f
 ): ByteArray
 
 expect class AudioRecorder() {
@@ -60,6 +64,9 @@ expect class AudioRecorder() {
 
 expect class AudioPlayer() {
     fun play(url: String, isRingtone: Boolean = false)
+    /** Caller's waiting tone on the voice-call channel; follows the speaker/earpiece choice. */
+    fun playCallTone(url: String, speakerOn: Boolean)
+    fun setCallToneSpeaker(on: Boolean)
     fun pause()
     fun resume()
     fun stop()

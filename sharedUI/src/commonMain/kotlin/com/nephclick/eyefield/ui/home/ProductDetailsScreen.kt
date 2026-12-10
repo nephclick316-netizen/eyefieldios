@@ -78,6 +78,8 @@ class ProductDetailsScreen(val productId: String) : Screen {
         var isReportReasonDropdownExpanded by remember { mutableStateOf(false) }
 
         LaunchedEffect(productId) {
+            // A view for the seller's Business Insights (not counted for the seller themselves)
+            launch { Supabase.recordProductEvent(productId, "view") }
             product = Supabase.fetchProductDetails(productId)
             product?.let { p ->
                 seller = Supabase.fetchProfile(p.sellerId)
@@ -108,7 +110,7 @@ class ProductDetailsScreen(val productId: String) : Screen {
         var currentUserId by remember { mutableStateOf<String?>(null) }
 
         LaunchedEffect(Unit) {
-            currentUserId = Supabase.client.auth.currentSessionOrNull()?.user?.id
+            currentUserId = Supabase.currentUserId()
         }
 
         // Local Orange Theme Wrapper - respects dark mode
@@ -130,12 +132,43 @@ class ProductDetailsScreen(val productId: String) : Screen {
                             TextButton(onClick = { navigator.pop() }) { Text(stringResource(Res.string.back)) }
                         },
                         actions = {
+                            val sharePlatformCtx = LocalPlatformContext()
+                            val shareTargetCurrency = com.nephclick.eyefield.utils.GlobalState.selectedCurrency.value
+                            IconButton(
+                                onClick = {
+                                    val pItem = product ?: return@IconButton
+                                    val formattedPrice = com.nephclick.eyefield.utils.CurrencyConverter.formatConverted(
+                                        pItem.currentPrice,
+                                        pItem.currency,
+                                        shareTargetCurrency
+                                    )
+                                    val shareLink = "https://eyefield.pro/product/${pItem.id}"
+                                    coroutineScope.launch { Supabase.recordProductEvent(pItem.id, "share") }
+                                    com.nephclick.eyefield.utils.shareText(
+                                        sharePlatformCtx,
+                                        "${pItem.name} ($formattedPrice)\n$shareLink"
+                                    )
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = com.nephclick.eyefield.ui.components.AppIcons.ArrowUpRight,
+                                    contentDescription = "Share product",
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(21.dp)
+                                )
+                            }
                             IconButton(onClick = { expandedMenu = true }) {
                                 androidx.compose.material3.Icon(imageVector = com.nephclick.eyefield.ui.components.AppIcons.MoreVertical, contentDescription = stringResource(Res.string.more_options), tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(22.dp))
                             }
+                            val isAdminProd = com.nephclick.eyefield.utils.rememberIsAdmin()
+                            val isFrProdMenu = com.nephclick.eyefield.utils.GlobalState.currentLanguage.value == "fr"
                             androidx.compose.material3.DropdownMenu(
                                 expanded = expandedMenu,
-                                onDismissRequest = { expandedMenu = false }
+                                onDismissRequest = { expandedMenu = false },
+                                shape = RoundedCornerShape(16.dp),
+                                containerColor = MaterialTheme.colorScheme.surface,
+                                tonalElevation = 4.dp,
+                                border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                             ) {
                                 if (isProductOwner) {
                                     androidx.compose.material3.DropdownMenuItem(
@@ -143,6 +176,48 @@ class ProductDetailsScreen(val productId: String) : Screen {
                                         onClick = {
                                             expandedMenu = false
                                             product?.id?.let { navigator.push(CreateProductScreen(productIdToEdit = it)) }
+                                        }
+                                    )
+                                }
+                                if (isAdminProd && product != null) {
+                                    val currentlySuspended = product!!.isSuspended
+                                    androidx.compose.material3.DropdownMenuItem(
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = com.nephclick.eyefield.ui.components.AppIcons.ShieldLock,
+                                                contentDescription = null,
+                                                tint = Color(0xFFD97706),
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        },
+                                        text = {
+                                            Text(
+                                                text = if (currentlySuspended) {
+                                                    if (isFrProdMenu) "Réactiver le produit" else "Unsuspend Product"
+                                                } else {
+                                                    if (isFrProdMenu) "Suspendre le produit" else "Suspend Product"
+                                                },
+                                                color = Color(0xFFD97706),
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        },
+                                        onClick = {
+                                            expandedMenu = false
+                                            val target = product ?: return@DropdownMenuItem
+                                            val nextState = !target.isSuspended
+                                            coroutineScope.launch {
+                                                val ok = Supabase.setProductSuspended(target.id, nextState)
+                                                if (ok) {
+                                                    product = target.copy(isSuspended = nextState)
+                                                    com.nephclick.eyefield.ui.components.AppSnackbar.show(
+                                                        if (nextState) {
+                                                            if (isFrProdMenu) "Produit suspendu (masqué aux utilisateurs)" else "Product suspended — hidden from users"
+                                                        } else {
+                                                            if (isFrProdMenu) "Produit réactivé" else "Product unsuspended"
+                                                        }
+                                                    )
+                                                }
+                                            }
                                         }
                                     )
                                 }
@@ -172,6 +247,36 @@ class ProductDetailsScreen(val productId: String) : Screen {
                                             showReportDialog = true
                                         }
                                     )
+                                    val sellerToBlock = product?.sellerId
+                                    val isFrMenu = com.nephclick.eyefield.utils.GlobalState.currentLanguage.value == "fr"
+                                    if (!sellerToBlock.isNullOrBlank()) {
+                                        androidx.compose.material3.DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = if (isFrMenu) "Bloquer le vendeur" else "Block Seller",
+                                                    color = MaterialTheme.colorScheme.error
+                                                )
+                                            },
+                                            onClick = {
+                                                expandedMenu = false
+                                                val uid = Supabase.currentUserId()
+                                                if (uid != null) {
+                                                    coroutineScope.launch {
+                                                        try {
+                                                            Supabase.blockUser(uid, sellerToBlock)
+                                                            product?.id?.let { pid ->
+                                                                com.nephclick.eyefield.utils.GlobalState.hiddenProductIds.value =
+                                                                    com.nephclick.eyefield.utils.GlobalState.hiddenProductIds.value + pid
+                                                            }
+                                                            navigator.pop()
+                                                        } catch (_: Exception) {}
+                                                    }
+                                                } else {
+                                                    navigator.push(com.nephclick.eyefield.ui.auth.LoginScreen())
+                                                }
+                                            }
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -183,7 +288,7 @@ class ProductDetailsScreen(val productId: String) : Screen {
                         tonalElevation = 8.dp,
                         shadowElevation = 8.dp
                     ) {
-                        val currentUid = Supabase.client.auth.currentSessionOrNull()?.user?.id
+                        val currentUid = Supabase.currentUserId()
                         var isSavedInCart by remember(product?.id, currentUid) {
                             mutableStateOf(
                                 if (currentUid != null && product?.id != null) {
@@ -191,8 +296,29 @@ class ProductDetailsScreen(val productId: String) : Screen {
                                 } else false
                             )
                         }
+                        Column(
+                            modifier = Modifier.fillMaxWidth().navigationBarsPadding()
+                        ) {
+                        // Endocard: "Try it on" (clothes, shoes, accessories) / "See it in your space" (furniture, decor)
+                        val visualizeMode = product?.let { visualizeModeFor(it) }
+                        if (visualizeMode != null) {
+                            FilledTonalButton(
+                                onClick = {
+                                    val pId = product?.id ?: return@FilledTonalButton
+                                    if (currentUid == null) navigator.push(com.nephclick.eyefield.ui.auth.LoginScreen())
+                                    else navigator.push(VirtualTryOnScreen(pId))
+                                },
+                                modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp).height(46.dp),
+                                shape = RoundedCornerShape(23.dp)
+                            ) {
+                                Text(
+                                    stringResource(if (visualizeMode == "room") Res.string.tryon_room_button else Res.string.tryon_outfit_button),
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(16.dp),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -203,6 +329,7 @@ class ProductDetailsScreen(val productId: String) : Screen {
                                         navigator.push(com.nephclick.eyefield.ui.auth.LoginScreen())
                                     } else {
                                         isSavedInCart = Supabase.toggleSavedCartProduct(currentUid, pId)
+                                        if (isSavedInCart) coroutineScope.launch { Supabase.recordProductEvent(pId, "save") }
                                     }
                                 },
                                 modifier = Modifier.weight(1f).height(56.dp),
@@ -226,6 +353,7 @@ class ProductDetailsScreen(val productId: String) : Screen {
                                             navigator.push(com.nephclick.eyefield.ui.auth.LoginScreen())
                                         } else {
                                             coroutineScope.launch {
+                                                Supabase.recordProductEvent(pItem.id, "contact")
                                                 val sellerProfile = Supabase.fetchProfile(sellerId)
                                                 val room = Supabase.createOrGetChatRoom(currentUid, sellerId)
                                                 if (sellerProfile != null && room != null) {
@@ -263,16 +391,6 @@ class ProductDetailsScreen(val productId: String) : Screen {
                                 Text(stringResource(Res.string.chat_with_seller), style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold), color = Color.White, maxLines = 1)
                             }
                         }
-                        if (canDeleteProduct) {
-                            TextButton(
-                                onClick = {
-                                    productDeleteError = null
-                                    showDeleteProductConfirm = true
-                                },
-                                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
-                            ) {
-                                Text(stringResource(Res.string.delete_product), color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
-                            }
                         }
                     }
                 }
@@ -288,23 +406,11 @@ class ProductDetailsScreen(val productId: String) : Screen {
                 }
 
                 if (fullScreenImageUrl != null) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(Color.Black)
-                            .clickable { fullScreenImageUrl = null }
-                            .zIndex(10f)
-                    ) {
-                        AsyncImage(
-                            model = fullScreenImageUrl,
-                            contentDescription = "Full Screen",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                        IconButton(onClick = { fullScreenImageUrl = null }, modifier = Modifier.align(Alignment.TopEnd).padding(16.dp)) {
-                            androidx.compose.material3.Icon(imageVector = com.nephclick.eyefield.ui.components.AppIcons.Close, contentDescription = stringResource(Res.string.cancel), tint = Color.White, modifier = Modifier.size(26.dp))
-                        }
-                    }
+                    com.nephclick.eyefield.ui.components.DynamicZoomableImageDialog(
+                        imageUrl = fullScreenImageUrl!!,
+                        contentDescription = "Full Screen",
+                        onDismiss = { fullScreenImageUrl = null }
+                    )
                 }
 
                 Column(
@@ -314,6 +420,31 @@ class ProductDetailsScreen(val productId: String) : Screen {
                         .offset(y = jumpAnimation.dp)
                         .verticalScroll(rememberScrollState())
                 ) {
+                    if (p.isSuspended) {
+                        val isFrSusp = com.nephclick.eyefield.utils.GlobalState.currentLanguage.value == "fr"
+                        Surface(
+                            color = Color(0xFFF59E0B).copy(alpha = 0.18f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = com.nephclick.eyefield.ui.components.AppIcons.ShieldLock,
+                                    contentDescription = null,
+                                    tint = Color(0xFFD97706),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = if (isFrSusp) "SUSPENDU — Masqué à tous les utilisateurs (visible uniquement par l'admin)" else "SUSPENDED — Hidden from all users (visible to Admin only)",
+                                    color = Color(0xFFD97706),
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold)
+                                )
+                            }
+                        }
+                    }
                     // Media Gallery (R2 Urls)
                     if (p.mediaUrls.isNotEmpty()) {
                         var selectedImageIndex by remember { mutableStateOf(0) }
@@ -408,11 +539,6 @@ class ProductDetailsScreen(val productId: String) : Screen {
                                         Image(painterResource(Res.drawable.compose), contentDescription="Edit", modifier = Modifier.size(24.dp), colorFilter = ColorFilter.tint(MaterialTheme.colorScheme.primary))
                                     }
                                 }
-                                if (canDeleteProduct) {
-                                    IconButton(onClick = { showDeleteProductConfirm = true }) {
-                                        Image(painterResource(Res.drawable.recycle_bin), contentDescription="Delete", modifier = Modifier.size(24.dp), colorFilter = ColorFilter.tint(Color.Red))
-                                    }
-                                }
                                 IconButton(onClick = { 
                                     isLiked = !isLiked
                                     coroutineScope.launch {
@@ -501,35 +627,86 @@ class ProductDetailsScreen(val productId: String) : Screen {
                             }
                         }
 
-                        // Seller Profile
+                        // Seller Profile (tappable to view seller's profile)
                         if (seller != null) {
-                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 8.dp)) {
-                                UserAvatar(
-                                    avatarUrl = seller?.avatarUrl,
-                                    name = seller?.fullName ?: seller?.username ?: "Seller",
-                                    size = 40.dp
-                                )
-                                Spacer(modifier = Modifier.width(12.dp))
-                                Text(seller?.fullName ?: seller?.username ?: stringResource(Res.string.unknown_user), style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
+                            val isFrSeller = com.nephclick.eyefield.utils.GlobalState.currentLanguage.value == "fr"
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 8.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable {
+                                        val targetSellerId = seller?.id ?: p.sellerId
+                                        if (!targetSellerId.isNullOrBlank()) {
+                                            navigator.push(com.nephclick.eyefield.ui.profile.ProfileScreen(targetSellerId))
+                                        }
+                                    }
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp)
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                        UserAvatar(
+                                            avatarUrl = seller?.avatarUrl,
+                                            name = seller?.fullName ?: seller?.username ?: "Seller",
+                                            size = 42.dp
+                                        )
+                                        Spacer(modifier = Modifier.width(12.dp))
+                                        Column {
+                                            Text(
+                                                text = seller?.fullName ?: seller?.username ?: stringResource(Res.string.unknown_user),
+                                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Text(
+                                                text = if (isFrSeller) "Voir le profil" else "View profile",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                    }
+                                    androidx.compose.material3.Icon(
+                                        imageVector = com.nephclick.eyefield.ui.components.AppIcons.ChevronRight,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
                             }
                         }
 
                         HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 
-                        // Categories Breadcrumbs
+                        // Categories Breadcrumbs (tappable to view all products/services in that category)
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             val mainCategory = p.mainCategory
                             if (mainCategory != null) {
-                                Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = RoundedCornerShape(8.dp)) {
-                                    Text(text = mainCategory, color = MaterialTheme.colorScheme.onSecondaryContainer, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+                                Surface(
+                                    color = MaterialTheme.colorScheme.secondaryContainer,
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { navigator.push(AllProductsScreen(initialCategory = mainCategory)) }
+                                ) {
+                                    Text(text = mainCategory, color = MaterialTheme.colorScheme.onSecondaryContainer, style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold), modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
                                 }
                             }
                             
                             val subCategory = p.subCategory
                             if (subCategory != null) {
                                 androidx.compose.material3.Icon(imageVector = com.nephclick.eyefield.ui.components.AppIcons.ChevronRight, contentDescription = null, tint = Color.Gray, modifier = Modifier.padding(horizontal = 6.dp).size(16.dp))
-                                Surface(color = MaterialTheme.colorScheme.tertiaryContainer, shape = RoundedCornerShape(8.dp)) {
-                                    Text(text = subCategory, color = MaterialTheme.colorScheme.onTertiaryContainer, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+                                Surface(
+                                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { navigator.push(AllProductsScreen(initialCategory = subCategory)) }
+                                ) {
+                                    Text(text = subCategory, color = MaterialTheme.colorScheme.onTertiaryContainer, style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold), modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
                                 }
                             }
                         }
@@ -539,6 +716,93 @@ class ProductDetailsScreen(val productId: String) : Screen {
                         if (!description.isNullOrBlank()) {
                             Text(stringResource(Res.string.description), style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold), modifier = Modifier.padding(top = 8.dp))
                             Text(text = description, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+
+                        // Service / Rental / Hire Details card
+                        val isServiceItem = p.listingType.equals("service", ignoreCase = true) ||
+                            p.mainCategory.equals("Services", ignoreCase = true) ||
+                            p.subCategory.equals("Services", ignoreCase = true)
+                        if (isServiceItem) {
+                            val isFr = com.nephclick.eyefield.utils.GlobalState.currentLanguage.value == "fr"
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier.fillMaxWidth().padding(top = 12.dp)
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = if (isFr) "Détails du service / location" else "Service & Hire Details",
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    val serviceRows = buildList {
+                                        p.serviceCategory?.takeIf { it.isNotBlank() }?.let {
+                                            add((if (isFr) "Spécialité / Type" else "Specialty / Type") to it)
+                                        }
+                                        p.paymentModel?.takeIf { it.isNotBlank() }?.let {
+                                            add((if (isFr) "Paiement" else "Payment") to it)
+                                        }
+                                        val minS = p.salaryMin
+                                        val maxS = p.salaryMax
+                                        if (minS != null || maxS != null) {
+                                            val minFmt = minS?.let {
+                                                com.nephclick.eyefield.utils.CurrencyConverter.formatConverted(it, p.currency, selectedCurrency, liveRates)
+                                            }
+                                            val maxFmt = maxS?.let {
+                                                com.nephclick.eyefield.utils.CurrencyConverter.formatConverted(it, p.currency, selectedCurrency, liveRates)
+                                            }
+                                            val rangeText = when {
+                                                minFmt != null && maxFmt != null -> "$minFmt – $maxFmt"
+                                                minFmt != null -> "${if (isFr) "À partir de" else "From"} $minFmt"
+                                                else -> "${if (isFr) "Jusqu'à" else "Up to"} $maxFmt"
+                                            }
+                                            add((if (isFr) "Tarif / Salaire" else "Rate / Salary") to rangeText)
+                                        }
+                                        p.availableHours?.takeIf { it.isNotBlank() }?.let {
+                                            add((if (isFr) "Disponibilité" else "Availability") to it)
+                                        }
+                                        p.deliveryTime?.takeIf { it.isNotBlank() }?.let {
+                                            add((if (isFr) "Délai" else "Delivery") to it)
+                                        }
+                                        p.experienceLevel?.takeIf { it.isNotBlank() }?.let {
+                                            add((if (isFr) "Expérience" else "Experience") to it)
+                                        }
+                                        p.workMode?.takeIf { it.isNotBlank() }?.let {
+                                            add((if (isFr) "Mode" else "Work Mode") to it)
+                                        }
+                                        val skillList = p.skills.orEmpty()
+                                        if (skillList.isNotEmpty()) {
+                                            add((if (isFr) "Compétences" else "Skills") to skillList.joinToString(", "))
+                                        }
+                                        p.portfolioUrl?.takeIf { it.isNotBlank() }?.let {
+                                            add("Portfolio" to it)
+                                        }
+                                    }
+                                    serviceRows.forEach { (label, value) ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.Top
+                                        ) {
+                                            Text(
+                                                text = label,
+                                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.weight(0.38f)
+                                            )
+                                            Text(
+                                                text = value,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                modifier = Modifier.weight(0.62f)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                         
                         HorizontalDivider(modifier = Modifier.padding(vertical = 16.dp))
@@ -568,7 +832,7 @@ class ProductDetailsScreen(val productId: String) : Screen {
                         
                         Button(onClick = { 
                             coroutineScope.launch {
-                                val userId = Supabase.client.auth.currentSessionOrNull()?.user?.id ?: return@launch
+                                val userId = Supabase.currentUserId() ?: return@launch
                                 val rev = ProductReview(productId = p.id, userId = userId, rating = selectedRating, reviewText = reviewText)
                                 Supabase.submitReview(rev)
                                 reviewText = ""
@@ -612,7 +876,7 @@ class ProductDetailsScreen(val productId: String) : Screen {
                                     }
                                     var reviewOwnerId by remember { mutableStateOf<String?>(null) }
                                     LaunchedEffect(Unit) {
-                                        reviewOwnerId = Supabase.client.auth.currentSessionOrNull()?.user?.id
+                                        reviewOwnerId = Supabase.currentUserId()
                                     }
                                     
                                     Surface(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha=0.5f), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
@@ -675,8 +939,17 @@ class ProductDetailsScreen(val productId: String) : Screen {
                                     value = reportReason,
                                     onValueChange = {},
                                     readOnly = true,
-                                    modifier = Modifier.fillMaxWidth().clickable { isReportReasonDropdownExpanded = true },
+                                    modifier = Modifier.fillMaxWidth(),
                                     trailingIcon = { Text("▼", modifier = Modifier.padding(end = 8.dp)) }
+                                )
+                                // The text field swallows taps; this transparent layer opens the list
+                                Box(
+                                    modifier = Modifier
+                                        .matchParentSize()
+                                        .clickable(
+                                            interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                                            indication = null
+                                        ) { isReportReasonDropdownExpanded = true }
                                 )
                                 androidx.compose.material3.DropdownMenu(
                                     expanded = isReportReasonDropdownExpanded,

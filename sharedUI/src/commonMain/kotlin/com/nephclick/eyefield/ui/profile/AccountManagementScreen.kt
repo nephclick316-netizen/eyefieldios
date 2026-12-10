@@ -87,7 +87,7 @@ class AccountManagementScreen : Screen {
         var searchResults by remember { mutableStateOf<List<Profile>>(emptyList()) }
         var blockedUsers by remember { mutableStateOf<List<Profile>>(emptyList()) }
         var isSearching by remember { mutableStateOf(false) }
-        val currentUserId = Supabase.client.auth.currentSessionOrNull()?.user?.id ?: ""
+        val currentUserId = Supabase.currentUserId() ?: ""
 
         LaunchedEffect(currentUserId) {
             if (currentUserId.isNotEmpty()) {
@@ -164,7 +164,7 @@ class AccountManagementScreen : Screen {
         var postReports by remember { mutableStateOf<List<PostReport>>(emptyList()) }
         var userReports by remember { mutableStateOf<List<UserReport>>(emptyList()) }
         var productReports by remember { mutableStateOf<List<ProductReport>>(emptyList()) }
-        val currentUserId = Supabase.client.auth.currentSessionOrNull()?.user?.id ?: ""
+        val currentUserId = Supabase.currentUserId() ?: ""
 
         LaunchedEffect(currentUserId) {
             if (currentUserId.isNotEmpty()) {
@@ -309,8 +309,17 @@ class AccountManagementScreen : Screen {
                                 value = deleteReason.ifBlank { stringResource(Res.string.select_a_reason) },
                                 onValueChange = {},
                                 readOnly = true,
-                                modifier = Modifier.fillMaxWidth().clickable { showDeleteReasonDropdown = true },
+                                modifier = Modifier.fillMaxWidth(),
                                 trailingIcon = { Text("▼") }
+                            )
+                            // The text field swallows taps; this transparent layer opens the list
+                            Box(
+                                modifier = Modifier
+                                    .matchParentSize()
+                                    .clickable(
+                                        interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                                        indication = null
+                                    ) { showDeleteReasonDropdown = true }
                             )
                             DropdownMenu(expanded = showDeleteReasonDropdown, onDismissRequest = { showDeleteReasonDropdown = false }) {
                                 deleteReasonsList.forEach { reason ->
@@ -333,7 +342,7 @@ class AccountManagementScreen : Screen {
                     TextButton(
                         onClick = {
                             coroutineScope.launch {
-                                val currentUserId = Supabase.client.auth.currentSessionOrNull()?.user?.id
+                                val currentUserId = Supabase.currentUserId()
                                 if (currentUserId != null) {
                                     Supabase.updateUserStatus(currentUserId, "deleted")
                                     Supabase.client.auth.signOut()

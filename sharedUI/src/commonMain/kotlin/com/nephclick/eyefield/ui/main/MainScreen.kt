@@ -36,11 +36,23 @@ class MainScreen : Screen {
         val navigator = LocalNavigator.currentOrThrow
         var selectedTab by rememberSaveable { mutableStateOf(2) } // Default to Cascadea (index 2)
         val sessionStatus by Supabase.client.auth.sessionStatus.collectAsState(SessionStatus.Initializing)
-        val isLoggedIn = sessionStatus is SessionStatus.Authenticated
+        // Still signed in while offline (login token waiting to be renewed), not only when Authenticated
+        val isLoggedIn = remember(sessionStatus) { Supabase.isSignedIn() }
 
         LaunchedEffect(isLoggedIn) {
+            // Qualified App Visit Tracker: only logs a visit after >= 60 continuous seconds in the app
+            launch {
+                kotlinx.coroutines.delay(60_000L)
+                val uid = Supabase.currentUserId()
+                val visitKey = "eyefield_has_visited_${uid ?: "guest"}"
+                val isReturning = com.nephclick.eyefield.utils.PersistentCache.getString(visitKey) == "true"
+                com.nephclick.eyefield.utils.PersistentCache.saveString(visitKey, "true")
+                try {
+                    Supabase.recordAppVisit(userId = uid, isReturning = isReturning, durationSeconds = 60)
+                } catch (_: Exception) {}
+            }
             if (isLoggedIn) {
-                val currentUserId = Supabase.client.auth.currentSessionOrNull()?.user?.id
+                val currentUserId = Supabase.currentUserId()
                 if (currentUserId != null) {
                     launch {
                         while (true) {
@@ -54,6 +66,12 @@ class MainScreen : Screen {
                     }
                 }
             }
+        }
+
+        // Tapped a notification on the status bar: go to Echoes, which opens its notifications panel
+        val openNotificationsRequest by com.nephclick.eyefield.utils.GlobalState.openNotificationsRequest
+        LaunchedEffect(openNotificationsRequest) {
+            if (openNotificationsRequest) selectedTab = 0
         }
 
         val adaptive = rememberAdaptive()

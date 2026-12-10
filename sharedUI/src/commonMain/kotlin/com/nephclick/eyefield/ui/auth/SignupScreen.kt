@@ -91,21 +91,21 @@ class SignupScreen : Screen {
                     text = stringResource(Res.string.terms_of_service),
                     color = MaterialTheme.colorScheme.primary,
                     textDecoration = TextDecoration.Underline,
-                    modifier = Modifier.clickable { /* Open ToS */ }
+                    modifier = Modifier.clickable { navigator.push(com.nephclick.eyefield.ui.profile.TermsOfServiceScreen()) }
                 )
                 Text(stringResource(Res.string.terms_and), style = MaterialTheme.typography.bodyMedium)
                 Text(
                     text = stringResource(Res.string.privacy_policy),
                     color = MaterialTheme.colorScheme.primary,
                     textDecoration = TextDecoration.Underline,
-                    modifier = Modifier.clickable { /* Open Privacy Policy */ }
+                    modifier = Modifier.clickable { navigator.push(com.nephclick.eyefield.ui.profile.PrivacyPolicyScreen()) }
                 )
             }
 
             Spacer(modifier = Modifier.height(24.dp))
 
             Button(
-                onClick = { /* Handle Sign Up */ },
+                onClick = { navigator.replace(LoginScreen()) },
                 modifier = Modifier.fillMaxWidth(),
                 enabled = canSignUp,
                 shape = MaterialTheme.shapes.medium

@@ -11,8 +11,12 @@ actual fun NativeCallUI(
     isVideoCall: Boolean,
     otherUserName: String,
     otherUserAvatarUrl: String?,
+    initialSpeakerOn: Boolean,
     onCallEnded: () -> Unit
 ) {
     // Stub for JVM/Desktop
     onCallEnded()
 }
+
+@Composable
+actual fun CallBackHandler(enabled: Boolean, onBack: () -> Unit) {}

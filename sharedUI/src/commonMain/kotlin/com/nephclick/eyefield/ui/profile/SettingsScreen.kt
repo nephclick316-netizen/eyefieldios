@@ -76,6 +76,8 @@ class SettingsScreen(
                 )
             }
         ) { paddingValues ->
+            val isAdminUser = com.nephclick.eyefield.utils.rememberIsAdmin() ||
+                com.nephclick.eyefield.utils.AdminAccess.isAdminEmail(profile?.email)
             LazyColumn(
                 modifier = Modifier.fillMaxSize().padding(paddingValues),
                 contentPadding = PaddingValues(16.dp)
@@ -224,6 +226,41 @@ class SettingsScreen(
                 // Section: Notifications
                 item { SectionHeader(stringResource(Res.string.notifications)) }
                 item {
+                    var incomingCallStyle by remember {
+                        mutableStateOf(
+                            com.nephclick.eyefield.utils.PersistentCache.getString("incoming_call_display_style")
+                                ?.takeIf { it == "popup" || it == "fullscreen" || it == "auto" } ?: "auto"
+                        )
+                    }
+                    var showCallStylePicker by remember { mutableStateOf(false) }
+                    val isFrenchLang = com.nephclick.eyefield.utils.GlobalState.currentLanguage.value == "fr"
+                    val fullScreenLabel = if (isFrenchLang) "Appel plein écran" else "Full-Screen Call"
+                    val popupLabel = if (isFrenchLang) "Notification contextuelle" else "Notification Popup"
+                    val autoLabel = if (isFrenchLang) "Automatique (comme WhatsApp)" else "Automatic (like WhatsApp)"
+                    fun styleLabel(opt: String) = when (opt) {
+                        "popup" -> popupLabel
+                        "fullscreen" -> fullScreenLabel
+                        else -> autoLabel
+                    }
+
+                    SettingsItem(
+                        title = if (isFrenchLang) "Affichage des appels entrants" else "Incoming Call Display",
+                        subtitle = styleLabel(incomingCallStyle),
+                        onClick = { showCallStylePicker = true }
+                    )
+                    if (showCallStylePicker) {
+                        com.nephclick.eyefield.ui.components.IosSlidingPicker(
+                            title = if (isFrenchLang) "Affichage des appels entrants" else "Incoming Call Display",
+                            items = listOf("auto", "popup", "fullscreen"),
+                            selectedItem = incomingCallStyle,
+                            itemLabel = { opt -> styleLabel(opt) },
+                            onItemSelected = { opt ->
+                                incomingCallStyle = opt
+                                com.nephclick.eyefield.utils.PersistentCache.saveString("incoming_call_display_style", opt)
+                            },
+                            onDismissRequest = { showCallStylePicker = false }
+                        )
+                    }
                     SettingsSwitchItem(title = stringResource(Res.string.push_notifications), subtitle = stringResource(Res.string.receive_alerts_on_device), checked = pushNotifications, onCheckedChange = { pushNotifications = it })
                     SettingsSwitchItem(title = stringResource(Res.string.email_notifications), subtitle = stringResource(Res.string.receive_updates_via_email), checked = emailNotifications, onCheckedChange = { emailNotifications = it })
                     Spacer(modifier = Modifier.height(24.dp))
@@ -244,13 +281,17 @@ class SettingsScreen(
                     SettingsItem(title = stringResource(Res.string.confidentiality_agreement), onClick = { 
                         navigator.push(PrivacyPolicyScreen()) 
                     })
+                    val installedVersion = com.nephclick.eyefield.utils.rememberAppVersionInfo()
+                    val isFrAbout = com.nephclick.eyefield.utils.GlobalState.currentLanguage.value == "fr"
+                    SettingsItem(
+                        title = if (isFrAbout) "À propos d'EyeField" else "About EyeField",
+                        subtitle = "Version ${installedVersion.versionName} · ${if (isFrAbout) "Mises à jour & infos" else "Updates & info"}",
+                        onClick = { navigator.push(AboutEyeFieldScreen()) }
+                    )
                     Spacer(modifier = Modifier.height(24.dp))
                 }
 
                 // Section: Admin (strictly visible to verified admins only)
-                val currentEmail = Supabase.client.auth.currentSessionOrNull()?.user?.email?.lowercase()
-                    ?: profile?.email?.lowercase() ?: ""
-                val isAdminUser = com.nephclick.eyefield.utils.AdminAccess.isAdminEmail(currentEmail)
                 if (isAdminUser) {
                     item { SectionHeader(stringResource(Res.string.admin)) }
                     item {
@@ -314,16 +355,36 @@ class SettingsScreen(
                     onDismissRequest = { showDeleteDialog = false },
                     title = { Text(stringResource(Res.string.delete_account)) },
                     text = {
+                        val isFrDel = com.nephclick.eyefield.utils.GlobalState.currentLanguage.value == "fr"
                         Column {
-                            Text(stringResource(Res.string.delete_account_confirmation), modifier = Modifier.padding(bottom = 16.dp))
+                            Text(stringResource(Res.string.delete_account_confirmation), modifier = Modifier.padding(bottom = 10.dp))
+                            Text(
+                                text = if (isFrDel) {
+                                    "Votre profil, vos publications, vos annonces et vos messages seront définitivement supprimés sous 30 jours. Vous pouvez également demander la suppression sur eyefield.pro/delete-account."
+                                } else {
+                                    "Your profile, posts, listings, and messages will be permanently deleted within 30 days. You can also submit a deletion request anytime at eyefield.pro/delete-account."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(bottom = 14.dp)
+                            )
                             Text(stringResource(Res.string.why_leaving), fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 8.dp))
                             Box {
                                 OutlinedTextField(
                                     value = deleteReason.ifBlank { stringResource(Res.string.select_a_reason) },
                                     onValueChange = {},
                                     readOnly = true,
-                                    modifier = Modifier.fillMaxWidth().clickable { showDeleteReasonDropdown = true },
+                                    modifier = Modifier.fillMaxWidth(),
                                     trailingIcon = { Text("▼") }
+                                )
+                                // The text field swallows taps; this transparent layer opens the list
+                                Box(
+                                    modifier = Modifier
+                                        .matchParentSize()
+                                        .clickable(
+                                            interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                                            indication = null
+                                        ) { showDeleteReasonDropdown = true }
                                 )
                                 DropdownMenu(expanded = showDeleteReasonDropdown, onDismissRequest = { showDeleteReasonDropdown = false }) {
                                     deleteReasonsList.forEach { reason ->
@@ -346,7 +407,7 @@ class SettingsScreen(
                         TextButton(
                             onClick = {
                                 coroutineScope.launch {
-                                    val currentUserId = Supabase.client.auth.currentSessionOrNull()?.user?.id
+                                    val currentUserId = Supabase.currentUserId()
                                     if (currentUserId != null) {
                                         Supabase.updateUserStatus(currentUserId, "deleted")
                                         Supabase.client.auth.signOut()
@@ -411,7 +472,18 @@ class SettingsScreen(
                         Text(text = subtitle, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-                Switch(checked = checked, onCheckedChange = onCheckedChange)
+                Switch(
+                    checked = checked,
+                    onCheckedChange = onCheckedChange,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = androidx.compose.ui.graphics.Color.White,
+                        checkedTrackColor = MaterialTheme.colorScheme.primary,
+                        checkedBorderColor = MaterialTheme.colorScheme.primary,
+                        uncheckedThumbColor = androidx.compose.ui.graphics.Color.White,
+                        uncheckedTrackColor = androidx.compose.ui.graphics.Color(0xFF94A3B8),
+                        uncheckedBorderColor = androidx.compose.ui.graphics.Color(0xFF64748B)
+                    )
+                )
             }
         }
     }

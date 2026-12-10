@@ -5,7 +5,9 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.Build
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.result.contract.ActivityResultContracts
@@ -20,6 +22,16 @@ import androidx.compose.ui.unit.dp
 @android.annotation.SuppressLint("InvalidFragmentVersionForActivityResult")
 class SettingsActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.auto(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.TRANSPARENT
+            ),
+            navigationBarStyle = SystemBarStyle.auto(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.TRANSPARENT
+            )
+        )
         super.onCreate(savedInstanceState)
 
         val prefs = getSharedPreferences("eyefield_prefs", Context.MODE_PRIVATE)
@@ -44,7 +56,7 @@ class SettingsActivity : ComponentActivity() {
             }
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Column(modifier = Modifier.padding(16.dp)) {
+            Column(modifier = Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp)) {
                         Text("Incoming Call Wake Settings", style = MaterialTheme.typography.headlineSmall)
                         Spacer(modifier = Modifier.height(12.dp))
                         Text("Wake duration (ms):", style = MaterialTheme.typography.bodyMedium)
@@ -86,7 +98,7 @@ class SettingsActivity : ComponentActivity() {
                             // Try to send telemetry to Supabase if available; non-fatal
                             kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
                             try {
-                                    val userId = com.nephclick.eyefield.Supabase.client.auth.currentSessionOrNull()?.user?.id
+                                    val userId = com.nephclick.eyefield.Supabase.currentUserId()
                                     if (userId != null) {
                                         try {
                                             com.nephclick.eyefield.Supabase.sendTelemetryRecord(userId, permDenied, wakeFailures)

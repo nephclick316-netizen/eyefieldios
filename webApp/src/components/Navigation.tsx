@@ -2,7 +2,6 @@ import React from "react";
 import { Link } from "react-router-dom";
 import {
   Smile,
-  MessageCircle,
   Phone,
   User,
   Settings,
@@ -24,10 +23,6 @@ const Navigation = () => {
           <Link to="/echo" className="flex items-center space-x-2 px-3 py-2 rounded-md text-sm font-medium hover:bg-accent/10">
             <Smile size={20} />
             <span>Echoes</span>
-          </Link>
-          <Link to="/chat" className="flex items-center space-x-2 px-3 py-2 rounded-md text-sm font-medium hover:bg-accent/10">
-            <MessageCircle size={20} />
-            <span>Chats</span>
           </Link>
           <Link to="/calls" className="flex items-center space-x-2 px-3 py-2 rounded-md text-sm font-medium hover:bg-accent/10">
             <Phone size={20} />

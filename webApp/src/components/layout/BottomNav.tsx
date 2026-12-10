@@ -3,7 +3,7 @@
 import React from "react";
 import { NavLink, useLocation } from "react-router-dom";
 import { motion } from "framer-motion";
-import { MessageCircle, User, Phone, Briefcase, Smile } from "lucide-react";
+import { User, Phone, Briefcase, Smile } from "lucide-react";
 import { useLanguage } from "@/context/LanguageContext";
 import CascadeaRunningIcon from "../CascadeaRunningIcon";
 
@@ -13,7 +13,6 @@ const BottomNav = () => {
 
   const navItems = [
     { path: "/echo", icon: Smile, label: t("nav.echo") },
-    { path: "/chat", icon: MessageCircle, label: t("nav.chat") },
     { path: "/", icon: CascadeaRunningIcon, label: t("nav.home") },
     { path: "/calls", icon: Phone, label: "Calls" },
     { path: "/business", icon: Briefcase, label: "Business" },

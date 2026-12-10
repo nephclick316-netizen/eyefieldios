@@ -19,10 +19,22 @@ data class Profile(
     @SerialName("avatar_url") val avatarUrl: String? = null,
     @SerialName("banner_url") val bannerUrl: String? = null,
     val status: String = "active",
+    @SerialName("suspension_reason") val suspensionReason: String? = null,
     @SerialName("onboarding_completed") val onboardingCompleted: Boolean = false,
     @SerialName("followers_count") val followersCount: Int = 0,
     @SerialName("following_count") val followingCount: Int = 0,
-    @SerialName("last_seen") val lastSeen: String? = null
+    @SerialName("last_seen") val lastSeen: String? = null,
+    val badge: String? = null,
+    @SerialName("created_at") val createdAt: String? = null
+) : PlatformSerializable
+
+@Serializable
+data class AppVisit(
+    val id: String = "",
+    @SerialName("user_id") val userId: String? = null,
+    @SerialName("is_returning") val isReturning: Boolean = false,
+    @SerialName("duration_seconds") val durationSeconds: Int = 60,
+    @SerialName("created_at") val createdAt: String? = null
 ) : PlatformSerializable
 
 /**
@@ -61,7 +73,9 @@ data class PromotionalCard(
     val title: String,
     @SerialName("image_url") val imageUrl: String,
     val link: String? = null,
-    val active: Boolean = true
+    val active: Boolean = true,
+    @SerialName("product_ids") val productIds: List<String> = emptyList(),
+    @SerialName("expires_at") val expiresAt: String? = null
 ) : PlatformSerializable
 
 @Serializable
@@ -81,7 +95,24 @@ data class Product(
     @SerialName("available_colors") val availableColors: List<String> = emptyList(),
     @SerialName("created_at") val createdAt: String? = null,
     @SerialName("likes_count") val likesCount: Int = 0,
-    @SerialName("rating_avg") val ratingAvg: Double = 0.0
+    @SerialName("rating_avg") val ratingAvg: Double = 0.0,
+    // Online Services listing fields (populated when mainCategory == "Services" or listingType == "service")
+    @SerialName("listing_type") val listingType: String = "product",
+    @SerialName("service_category") val serviceCategory: String? = null,
+    @SerialName("payment_model") val paymentModel: String? = null,
+    @SerialName("salary_min") val salaryMin: Double? = null,
+    @SerialName("salary_max") val salaryMax: Double? = null,
+    @SerialName("delivery_time") val deliveryTime: String? = null,
+    @SerialName("available_hours") val availableHours: String? = null,
+    @SerialName("experience_level") val experienceLevel: String? = null,
+    @SerialName("work_mode") val workMode: String? = null,
+    val skills: List<String>? = null,
+    @SerialName("portfolio_url") val portfolioUrl: String? = null,
+    @SerialName("is_suspended") val isSuspended: Boolean = false,
+    /** Real size given by the seller, e.g. "W 60 x D 55 x H 90 cm" (used by "See it in your space"). */
+    val dimensions: String? = null,
+    /** Endocard preview: null = automatic, "outfit" = Try it on, "room" = See it in your space, "off". */
+    @SerialName("try_on") val tryOn: String? = null
 ) : PlatformSerializable
 
 @Serializable
@@ -152,7 +183,8 @@ data class Post(
     @SerialName("created_at") val createdAt: String? = null,
     @SerialName("comments_count") val commentsCount: Int = 0,
     @SerialName("emojis_count") val emojisCount: Int = 0,
-    @SerialName("applause_count") val applauseCount: Int = 0
+    @SerialName("applause_count") val applauseCount: Int = 0,
+    @SerialName("is_suspended") val isSuspended: Boolean = false
 ) : PlatformSerializable
 
 @Serializable
@@ -161,6 +193,15 @@ data class PostComment(
     @SerialName("post_id") val postId: String,
     @SerialName("user_id") val userId: String,
     val text: String,
+    @SerialName("parent_id") val parentId: String? = null,
+    @SerialName("created_at") val createdAt: String? = null
+) : PlatformSerializable
+
+@Serializable
+data class PostCommentLike(
+    val id: String = "",
+    @SerialName("comment_id") val commentId: String,
+    @SerialName("user_id") val userId: String,
     @SerialName("created_at") val createdAt: String? = null
 ) : PlatformSerializable
 
@@ -223,8 +264,39 @@ data class ChatMessage(
     val text: String,
     @SerialName("media_url") val mediaUrl: String? = null,
     @SerialName("is_read") val isRead: Boolean = false,
-    @SerialName("created_at") val createdAt: String? = null
+    @SerialName("created_at") val createdAt: String? = null,
+    // Privacy Mode (server-managed; never sent on insert, see sql/privacy_server_delete.sql)
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    @SerialName("seen_at") val seenAt: String? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    @SerialName("expires_at") val expiresAt: String? = null,
+    // When the recipient's phone downloaded the message (server-managed; two grey ticks)
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    @SerialName("delivered_at") val deliveredAt: String? = null
 ) : PlatformSerializable
+
+/** Status of the last message in a chat, for the ticks in the chat list. */
+@Serializable
+data class LastMessageStatus(
+    @SerialName("room_id") val roomId: String,
+    @SerialName("sender_id") val senderId: String,
+    @SerialName("is_read") val isRead: Boolean = false,
+    @SerialName("delivered_at") val deliveredAt: String? = null,
+    @SerialName("created_at") val createdAt: String? = null
+)
+
+/** What a message's ticks should show. */
+enum class MessageReceipt { PENDING, SENT, DELIVERED, READ }
+
+fun messageReceipt(isRead: Boolean, deliveredAt: String?, isOnServer: Boolean = true): MessageReceipt = when {
+    isRead -> MessageReceipt.READ
+    !deliveredAt.isNullOrBlank() -> MessageReceipt.DELIVERED
+    isOnServer -> MessageReceipt.SENT
+    else -> MessageReceipt.PENDING
+}
 
 
 @Serializable
@@ -278,6 +350,18 @@ data class Notification(
 ) : PlatformSerializable
 
 @Serializable
+data class SuspensionAppeal(
+    val id: String = "",
+    @SerialName("user_id") val userId: String,
+    @SerialName("suspension_reason") val suspensionReason: String? = null,
+    @SerialName("appeal_category") val appealCategory: String = "Mistaken Identity",
+    val message: String,
+    val status: String = "pending", // "pending", "approved", "rejected"
+    @SerialName("created_at") val createdAt: String? = null,
+    @SerialName("reviewed_at") val reviewedAt: String? = null
+) : PlatformSerializable
+
+@Serializable
 data class UserReport(
     val id: String = "",
     @SerialName("reporter_id") val reporterId: String,
@@ -290,10 +374,13 @@ data class UserReport(
 @Serializable
 data class PromoCard(
     val id: String = "",
+    val title: String? = null,
     @SerialName("image_url") val imageUrl: String,
     @SerialName("product_id") val productId: String? = null,
+    @SerialName("product_ids") val productIds: List<String> = emptyList(),
     @SerialName("external_url") val externalUrl: String? = null,
-    val country: String,
+    val country: String = "Global",
+    @SerialName("expires_at") val expiresAt: String? = null,
     @SerialName("created_at") val createdAt: String? = null
 ) : PlatformSerializable
 

@@ -146,6 +146,54 @@ actual fun rememberCameraLauncher(onImagePicked: (ByteArray?) -> Unit): () -> Un
     }
 }
 
+internal fun decodeBitmapRespectingExif(bytes: ByteArray, options: BitmapFactory.Options? = null): Bitmap? {
+    val decoded = if (options != null) {
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+    } else {
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+    } ?: return null
+
+    val orientation = try {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+            android.media.ExifInterface(java.io.ByteArrayInputStream(bytes))
+                .getAttributeInt(
+                    android.media.ExifInterface.TAG_ORIENTATION,
+                    android.media.ExifInterface.ORIENTATION_NORMAL
+                )
+        } else {
+            android.media.ExifInterface.ORIENTATION_NORMAL
+        }
+    } catch (_: Throwable) {
+        android.media.ExifInterface.ORIENTATION_NORMAL
+    }
+
+    val matrix = android.graphics.Matrix()
+    when (orientation) {
+        android.media.ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+        android.media.ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+        android.media.ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+        android.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+        android.media.ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+        android.media.ExifInterface.ORIENTATION_TRANSPOSE -> {
+            matrix.postRotate(90f)
+            matrix.postScale(-1f, 1f)
+        }
+        android.media.ExifInterface.ORIENTATION_TRANSVERSE -> {
+            matrix.postRotate(270f)
+            matrix.postScale(-1f, 1f)
+        }
+        else -> return decoded
+    }
+
+    return try {
+        val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+        if (rotated !== decoded) decoded.recycle()
+        rotated
+    } catch (_: Throwable) {
+        decoded
+    }
+}
+
 actual fun compressImage(bytes: ByteArray, maxWidth: Int, maxHeight: Int, quality: Int): ByteArray {
     val options = BitmapFactory.Options()
     options.inJustDecodeBounds = true
@@ -163,7 +211,7 @@ actual fun compressImage(bytes: ByteArray, maxWidth: Int, maxHeight: Int, qualit
     options.inJustDecodeBounds = false
     options.inSampleSize = inSampleSize
 
-    val decodedBitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+    val decodedBitmap = decodeBitmapRespectingExif(bytes, options)
         ?: return bytes // If decoding fails, return original bytes
 
     val outputStream = ByteArrayOutputStream()
@@ -487,13 +535,24 @@ actual fun applyImageAdjustments(
     hue: Float,
     vignette: Float,
     skinSmooth: Float,
-    presetId: String
+    presetId: String,
+    cropLeft: Float,
+    cropTop: Float,
+    cropRight: Float,
+    cropBottom: Float
 ): ByteArray {
     return try {
-        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return bytes
-        val cropped = if (cropAspect != null && cropAspect > 0f) {
-            val w = decoded.width
-            val h = decoded.height
+        val decoded = decodeBitmapRespectingExif(bytes) ?: return bytes
+        val w = decoded.width
+        val h = decoded.height
+        val hasCustomCrop = cropLeft > 0.005f || cropTop > 0.005f || cropRight < 0.995f || cropBottom < 0.995f
+        val cropped = if (hasCustomCrop) {
+            val l = (cropLeft.coerceIn(0f, 0.95f) * w).toInt().coerceIn(0, w - 1)
+            val t = (cropTop.coerceIn(0f, 0.95f) * h).toInt().coerceIn(0, h - 1)
+            val r = (cropRight.coerceIn(0.05f, 1f) * w).toInt().coerceIn(l + 1, w)
+            val b = (cropBottom.coerceIn(0.05f, 1f) * h).toInt().coerceIn(t + 1, h)
+            Bitmap.createBitmap(decoded, l, t, (r - l).coerceAtLeast(1), (b - t).coerceAtLeast(1))
+        } else if (cropAspect != null && cropAspect > 0f) {
             val currentAspect = w.toFloat() / h.toFloat()
             val (cropW, cropH) = if (currentAspect > cropAspect) {
                 (h * cropAspect).toInt().coerceAtLeast(1) to h
@@ -685,21 +744,85 @@ actual fun rememberOpenDocumentWithChooser(): (String, String) -> Unit {
 
 actual class AudioPlayer actual constructor() {
     private var mediaPlayer: android.media.MediaPlayer? = null
+    /** True while a call tone (ringback) has put the phone in call-audio mode; undone by [stop]. */
+    private var callToneRouteActive = false
+
+    private fun appContext(): android.content.Context? = try {
+        java.lang.Class.forName("android.app.ActivityThread")
+            .getMethod("currentApplication")
+            .invoke(null) as? android.content.Context
+    } catch (e: Exception) {
+        null
+    }
 
     actual fun play(url: String, isRingtone: Boolean) {
+        startPlayer(
+            url = url,
+            usage = if (isRingtone) android.media.AudioAttributes.USAGE_NOTIFICATION_RINGTONE else android.media.AudioAttributes.USAGE_MEDIA,
+            contentType = if (isRingtone) android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION else android.media.AudioAttributes.CONTENT_TYPE_MUSIC,
+            looping = isRingtone
+        )
+    }
+
+    /**
+     * Plays the caller's "waiting for the other person" tone on the voice-call channel, so it follows
+     * the earpiece/speaker choice (like a normal phone) and isn't silenced by vibrate/Do Not Disturb.
+     */
+    actual fun playCallTone(url: String, speakerOn: Boolean) {
+        setCallToneSpeaker(speakerOn)
+        startPlayer(
+            url = url,
+            usage = android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION,
+            contentType = android.media.AudioAttributes.CONTENT_TYPE_SPEECH,
+            looping = true
+        )
+    }
+
+    actual fun setCallToneSpeaker(on: Boolean) {
+        val am = appContext()?.getSystemService(android.content.Context.AUDIO_SERVICE) as? android.media.AudioManager ?: return
         try {
-            stop()
+            am.mode = android.media.AudioManager.MODE_IN_COMMUNICATION
+            callToneRouteActive = true
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                if (on) {
+                    am.availableCommunicationDevices
+                        .firstOrNull { it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                        ?.let { am.setCommunicationDevice(it) }
+                } else {
+                    // Back to the default: earpiece, or a connected headset / Bluetooth device
+                    am.clearCommunicationDevice()
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = on
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
+    private fun resetCallToneRoute() {
+        if (!callToneRouteActive) return
+        callToneRouteActive = false
+        val am = appContext()?.getSystemService(android.content.Context.AUDIO_SERVICE) as? android.media.AudioManager ?: return
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                am.clearCommunicationDevice()
+            } else {
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = false
+            }
+            // The call engine (Agora) sets its own call-audio mode when it joins.
+            am.mode = android.media.AudioManager.MODE_NORMAL
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
+    private fun startPlayer(url: String, usage: Int, contentType: Int, looping: Boolean) {
+        try {
+            releasePlayer()
             mediaPlayer = android.media.MediaPlayer().apply {
-                val usage = if (isRingtone) {
-                    android.media.AudioAttributes.USAGE_NOTIFICATION_RINGTONE
-                } else {
-                    android.media.AudioAttributes.USAGE_MEDIA
-                }
-                val contentType = if (isRingtone) {
-                    android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION
-                } else {
-                    android.media.AudioAttributes.CONTENT_TYPE_MUSIC
-                }
                 setAudioAttributes(
                     android.media.AudioAttributes.Builder()
                         .setContentType(contentType)
@@ -709,13 +832,7 @@ actual class AudioPlayer actual constructor() {
                 if (url.startsWith("http://") || url.startsWith("https://") || url.startsWith("/")) {
                     setDataSource(url)
                 } else {
-                    val context = try {
-                        java.lang.Class.forName("android.app.ActivityThread")
-                            .getMethod("currentApplication")
-                            .invoke(null) as? android.content.Context
-                    } catch (e: Exception) {
-                        null
-                    }
+                    val context = appContext()
                     if (context != null) {
                         val assetPath = "composeResources/eyefield.sharedui.generated.resources/files/$url"
                         try {
@@ -736,15 +853,27 @@ actual class AudioPlayer actual constructor() {
                         setDataSource(url)
                     }
                 }
-                prepareAsync()
-                setOnPreparedListener { 
-                    it.isLooping = true
-                    start() 
+                setOnPreparedListener {
+                    it.isLooping = looping
+                    it.start()
                 }
+                prepareAsync()
             }
         } catch (e: Exception) {
             e.printStackTrace()
         }
+    }
+
+    private fun releasePlayer() {
+        try {
+            mediaPlayer?.apply {
+                if (isPlaying) stop()
+                release()
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        mediaPlayer = null
     }
 
     actual fun pause() {
@@ -756,15 +885,8 @@ actual class AudioPlayer actual constructor() {
     }
 
     actual fun stop() {
-        try {
-            mediaPlayer?.apply {
-                if (isPlaying) stop()
-                release()
-            }
-            mediaPlayer = null
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
+        releasePlayer()
+        resetCallToneRoute()
     }
 
     actual fun setSpeed(speed: Float) {

@@ -36,22 +36,35 @@ import androidx.compose.foundation.lazy.items
 import coil3.compose.AsyncImage
 import androidx.compose.ui.layout.ContentScale
 
-class AllProductsScreen : Screen {
+class AllProductsScreen(val initialCategory: String? = null) : Screen {
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
     override fun Content() {
         val navigator = LocalNavigator.currentOrThrow
         
-        var selectedCurrency by remember { mutableStateOf("UGX") }
+        var selectedCurrency by remember { mutableStateOf(com.nephclick.eyefield.utils.GlobalState.selectedCurrency.value) }
         var showCurrencyDropdown by remember { mutableStateOf(false) }
-        var selectedCategory by remember { mutableStateOf<String?>(null) }
-        val currencies = listOf("UGX", "KES", "TZS", "USD", "EUR", "GBP", "JPY", "CDF", "RWF")
-        val currencyFlags = mapOf(
-            "UGX" to "🇺🇬", "KES" to "🇰🇪", "TZS" to "🇹🇿", "USD" to "🇺🇸",
-            "EUR" to "🇪🇺", "GBP" to "🇬🇧", "JPY" to "🇯🇵", "CDF" to "🇨🇩", "RWF" to "🇷🇼"
-        )
+        var selectedCategory by remember { mutableStateOf<String?>(initialCategory) }
+        val currencies = com.nephclick.eyefield.utils.CurrencyConverter.supportedCurrencies
+        val currencyFlags = com.nephclick.eyefield.utils.CurrencyConverter.currencyFlags
         
-        val categories = listOf("House and equipment", "Electronique & Tech", "Fashion", "Vehicle", "Art & Craft", "Real Estate")
+        val categories = remember(initialCategory) {
+            val base = listOf(
+                "House and equipment",
+                "Electronique & Tech",
+                "Fashion & Women Accessories",
+                "Vehicle",
+                "Art & Craft",
+                "Real Estate",
+                "Hardware",
+                "Accomondation",
+                "Services",
+                "Others"
+            )
+            if (!initialCategory.isNullOrBlank() && base.none { it.equals(initialCategory, ignoreCase = true) }) {
+                listOf(initialCategory) + base
+            } else base
+        }
 
         var allProducts by remember { mutableStateOf<List<Product>>(emptyList()) }
         var isLoading by remember { mutableStateOf(true) }
@@ -223,31 +236,47 @@ class AllProductsScreen : Screen {
                 
                 Spacer(Modifier.height(24.dp))
 
-                Text(stringResource(Res.string.new_cascadea), style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold))
+                Text(
+                    text = selectedCategory ?: stringResource(Res.string.new_cascadea),
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+                )
                 Spacer(Modifier.height(16.dp))
                 
                 val filteredProducts = if (selectedCategory.isNullOrBlank()) allProducts else allProducts.filter { 
                     val mainCat = it.mainCategory
                     val subCat = it.subCategory
+                    val svcCat = it.serviceCategory
                     val cat = selectedCategory!!
                     (mainCat != null && mainCat.contains(cat, ignoreCase = true)) || 
                     (subCat != null && subCat.contains(cat, ignoreCase = true)) ||
+                    (svcCat != null && svcCat.contains(cat, ignoreCase = true)) ||
+                    (cat.equals("Services", ignoreCase = true) && it.listingType.equals("service", ignoreCase = true)) ||
                     it.name.contains(cat, ignoreCase = true) 
                 }
-                val displayProducts = filteredProducts.take(8)
+                val displayProducts = if (selectedCategory.isNullOrBlank()) filteredProducts.take(12) else filteredProducts
+                val liveRates = com.nephclick.eyefield.utils.GlobalState.liveUgxRates.value
                 LazyVerticalGrid(
                     columns = GridCells.Adaptive(minSize = 150.dp),
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
-                    modifier = Modifier.heightIn(max = 1000.dp),
+                    modifier = Modifier.heightIn(max = 2400.dp),
                     userScrollEnabled = false
                 ) {
                     items(displayProducts.size) { index ->
                         val p = displayProducts[index]
+                        val formattedPrice = com.nephclick.eyefield.utils.CurrencyConverter.formatConverted(
+                            amount = p.currentPrice,
+                            fromCurrency = p.currency,
+                            toCurrency = selectedCurrency,
+                            liveRates = liveRates
+                        )
+                        val isServiceBadge = p.listingType.equals("service", ignoreCase = true) ||
+                            p.mainCategory.equals("Services", ignoreCase = true) ||
+                            p.subCategory.equals("Services", ignoreCase = true)
                         ProductCardMini(
-                            title = p.name, 
-                            price = p.currentPrice.toString(), 
-                            currency = p.currency, 
+                            title = if (isServiceBadge) "[Service] ${p.name}" else p.name, 
+                            price = formattedPrice, 
+                            currency = "", 
                             mediaUrl = p.mediaUrls.firstOrNull(),
                             isLimitedEdition = p.isLimitedEdition
                         ) {
