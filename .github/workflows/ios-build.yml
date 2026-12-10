@@ -32,6 +32,8 @@ jobs:
                      -scheme iosApp
 
       - name: Build Unsigned iOS App
+        env:
+          GRADLE_OPTS: "-Xmx8192m -Dorg.gradle.jvmargs=-Xmx8192m"
         run: |
           xcodebuild -project iosApp/iosApp.xcodeproj \
                      -scheme iosApp \
