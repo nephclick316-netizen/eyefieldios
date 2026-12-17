@@ -47,7 +47,7 @@ final class SwiftAgoraCallEngine: NSObject, IosAgoraCallEngine {
             engine.enableVideo()
             let videoConfig = AgoraVideoEncoderConfiguration(
                 size: CGSize(width: 480, height: 360),
-                frameRate: .fps15,
+                frameRate: 15,
                 bitrate: AgoraVideoBitrateStandard,
                 orientationMode: .adaptative,
                 mirrorMode: .auto
